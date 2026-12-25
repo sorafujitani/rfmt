@@ -47,7 +47,7 @@ impl FormatRule for FallbackRule {
         // could swallow an intentional blank line captured by the node's
         // extent).
         if let Some(source_text) = ctx.extract_source(node) {
-            docs.push(chain_doc_or_verbatim(source_text));
+            docs.push(chain_doc_or_verbatim(node, source_text));
 
             // Mark any comments within this node's range as emitted
             // (they are included in the source extraction)

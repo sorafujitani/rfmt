@@ -7,7 +7,7 @@
 //! - Multiline method chain assignments: `x = foo.bar.baz`
 
 use crate::ast::{Node, NodeType};
-use crate::doc::{concat, hardline, indent, text, Doc};
+use crate::doc::{align_current, concat, hardline, indent, text, Doc};
 use crate::error::Result;
 use crate::format::context::FormatContext;
 use crate::format::registry::RuleRegistry;
@@ -38,7 +38,7 @@ impl FormatRule for InstanceVariableWriteRule {
 ///
 /// Handles three cases:
 /// 1. Block value (if/unless/case/begin/while/until/for): formats on new line with indent
-/// 2. Multiline method chain: reformats with indented chain style
+/// 2. Multiline method chain: aligns continuations with the first call operator
 /// 3. Simple value: inline assignment
 fn format_variable_write(
     node: &Node,
@@ -111,7 +111,7 @@ fn format_variable_write(
         ])));
     } else if inline_block_value {
         docs.push(text(format!("{} = ", name)));
-        docs.push(format_child(value, ctx, registry)?);
+        docs.push(align_current(format_child(value, ctx, registry)?));
     } else {
         // Check for multiline method chain
         let is_multiline_call = matches!(value.node_type, NodeType::CallNode)
@@ -120,12 +120,12 @@ fn format_variable_write(
         docs.push(text(format!("{} = ", name)));
 
         if is_multiline_call {
-            // Multiline call: reformat chain with indented style.
+            // Multiline call: align continuations with the first call operator.
             // Also trim a trailing newline left over from a heredoc tail
             // (`x = foo(<<~SQL)\n…\nSQL\n`) so it doesn't compound with the
             // surrounding hardline.
             if let Some(source_text) = ctx.extract_source(value) {
-                docs.push(chain_doc_or_verbatim(source_text.trim_start()));
+                docs.push(chain_doc_or_verbatim(value, source_text));
                 // The extracted text carries any interior comments verbatim
                 // (e.g. inside a `do…end` block); without marking them they
                 // get re-emitted at EOF by format_remaining_comments.
@@ -313,7 +313,7 @@ mod tests {
         let mut printer = Printer::new(&config);
         let result = printer.print(&doc);
 
-        // Should reformat chain with indented style
+        // Should preserve the chain while applying its alignment policy
         assert!(result.contains("x = foo"));
         assert!(result.contains(".bar"));
         assert!(result.contains(".baz"));

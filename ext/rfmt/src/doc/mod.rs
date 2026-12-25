@@ -144,6 +144,9 @@ pub enum Doc {
     /// Used for aligning continuation lines or heredoc content.
     Align { n: usize, contents: Box<Doc> },
 
+    /// Aligns line breaks in `contents` to the printer's current column.
+    AlignCurrent(Box<Doc>),
+
     /// Content to be appended at the end of the line.
     ///
     /// Useful for trailing commas that should only appear in multi-line mode.
@@ -177,6 +180,7 @@ impl Doc {
             Doc::TrailingComment(_) | Doc::LeadingComment { .. } => true,
             Doc::Line { .. } => false,
             Doc::Align { contents, .. } => contents.is_flat(),
+            Doc::AlignCurrent(contents) => contents.is_flat(),
             Doc::LineSuffix(_) => true,
             Doc::Fill(docs) => docs.iter().all(|d| d.is_flat()),
         }
@@ -198,6 +202,13 @@ mod tests {
         assert!(Doc::Text("hello".into()).is_flat());
         assert!(Doc::Empty.is_flat());
         assert!(Doc::Concat(vec![Doc::Text("a".into()), Doc::Text("b".into())]).is_flat());
+        assert!(Doc::AlignCurrent(Box::new(Doc::Text("a".into()))).is_flat());
+        assert!(!Doc::AlignCurrent(Box::new(Doc::Line {
+            soft: false,
+            hard: true,
+            literal: false,
+        }))
+        .is_flat());
 
         // Line is not flat
         assert!(!Doc::Line {

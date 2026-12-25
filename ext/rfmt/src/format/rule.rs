@@ -5,9 +5,9 @@
 
 use std::collections::VecDeque;
 
-use crate::ast::{CommentType, Node};
+use crate::ast::{CommentType, Node, NodeType};
 use crate::doc::{
-    concat, hardline, indent, leading_comment, literalline, text, trailing_comment, Doc,
+    align_current, concat, hardline, leading_comment, literalline, text, trailing_comment, Doc,
 };
 use crate::error::Result;
 
@@ -439,15 +439,14 @@ pub fn format_statements(
     Ok(concat(docs))
 }
 
-/// Returns the number of leading space/tab characters on the line containing `offset`.
-///
 /// Reformats a multiline method chain into a Doc that lets the printer own
 /// line anchoring, so the output is independent of the statement's column
 /// in the INPUT source (misindented input formats the same as clean input):
-/// - First line is kept as-is (trimmed at end)
-/// - Chain continuation lines (`.` / `&.`) become `hardline` + trimmed body
-///   inside `indent(...)`, rendering one indent level below wherever the
-///   statement lands in the output
+/// - The receiver prefix is printed first, then the remainder is wrapped in
+///   `align_current(...)`, anchoring every continuation to the first call
+///   operator column
+/// - Receiver relationships come from CallNode source ranges, so dots inside
+///   strings and arguments cannot be mistaken for the anchor
 /// - Other lines at or beyond the original chain indent (multi-line
 ///   arguments of a chain call) keep their offset RELATIVE to the chain
 ///   lines, baked as leading spaces on top of the hardline anchor
@@ -457,7 +456,7 @@ pub fn format_statements(
 ///
 /// Returns `None` when no transformation applies; callers fall back to the
 /// verbatim source text.
-pub fn reformat_chain_doc(source_text: &str) -> Option<Doc> {
+pub fn reformat_chain_doc(node: &Node, source_text: &str) -> Option<Doc> {
     let lines: Vec<&str> = source_text.lines().collect();
     if lines.len() <= 1 {
         return None;
@@ -470,9 +469,9 @@ pub fn reformat_chain_doc(source_text: &str) -> Option<Doc> {
     // collapses the nested chain one level to the left and breaks the
     // visual structure of the block body.
     //
-    // This deliberately keeps the reformat conservative: for a top-level
-    // `User.active.where(...)` chain, line 1 ends with an identifier so
-    // we still rewrite aligned → indented as PR #100 intended.
+    // This deliberately keeps the reformat conservative: a top-level
+    // `User.active.where(...)` chain still reaches the first-operator
+    // alignment path because line 1 ends with an identifier.
     let first_line = lines[0].trim_end();
     if first_line.ends_with('{') || first_line.ends_with(" do") || first_line.ends_with('|') {
         return None;
@@ -505,41 +504,128 @@ pub fn reformat_chain_doc(source_text: &str) -> Option<Doc> {
         }
     })?;
 
-    let mut rest: Vec<Doc> = Vec::with_capacity((lines.len() - 1) * 2);
-    for (i, line) in lines.iter().enumerate().skip(1) {
+    let range_start = node.location.start_offset;
+    let range_end = range_start.checked_add(source_text.len())?;
+    let (receiver_end, operator_start) =
+        first_call_operator_anchor(node, source_text, range_start, range_end)?;
+    let receiver_end = receiver_end.checked_sub(range_start)?;
+    let operator_start = operator_start.checked_sub(range_start)?;
+    if receiver_end > operator_start || operator_start >= source_text.len() {
+        return None;
+    }
+
+    // AlignCurrent captures a column on the current output line. A receiver
+    // that is itself multiline has no single stable anchor, so preserve that
+    // uncommon shape verbatim.
+    let receiver_prefix = source_text.get(..receiver_end)?;
+    if receiver_prefix.contains('\n') || receiver_prefix.contains('\r') {
+        return None;
+    }
+
+    let operator_line = source_text
+        .get(..operator_start)?
+        .bytes()
+        .filter(|b| *b == b'\n')
+        .count();
+    let operator_text = source_text
+        .get(operator_start..)?
+        .lines()
+        .next()?
+        .trim_end();
+
+    let mut aligned: Vec<Doc> = Vec::with_capacity((lines.len() - operator_line) * 2);
+    if operator_line > 0 {
+        aligned.push(hardline());
+    }
+    aligned.push(text(operator_text.to_string()));
+
+    for (i, line) in lines.iter().enumerate().skip(operator_line + 1) {
         let body = line.trim_start();
         let indent_cols = line.len() - body.len();
         if heredoc_body[i] {
-            rest.push(literalline());
-            rest.push(text((*line).to_string()));
+            aligned.push(literalline());
+            aligned.push(text((*line).to_string()));
         } else if is_chain_continuation(body) {
-            rest.push(hardline());
-            rest.push(text(body.trim_end().to_string()));
+            aligned.push(hardline());
+            aligned.push(text(body.trim_end().to_string()));
         } else if !body.is_empty() && indent_cols >= chain_indent {
             // Multi-line arguments inside a chain call like `.select( … )`
             // move together with the chain lines they belong to.
-            rest.push(hardline());
-            rest.push(text(format!(
+            aligned.push(hardline());
+            aligned.push(text(format!(
                 "{}{}",
                 " ".repeat(indent_cols - chain_indent),
                 body.trim_end()
             )));
         } else {
-            rest.push(literalline());
-            rest.push(text((*line).to_string()));
+            aligned.push(literalline());
+            aligned.push(text((*line).to_string()));
         }
     }
 
     Some(concat(vec![
-        text(first_line.to_string()),
-        indent(concat(rest)),
+        text(receiver_prefix.to_string()),
+        align_current(concat(aligned)),
     ]))
+}
+
+/// Appends content that belongs to the final chain call (notably a block) so
+/// its internal line breaks inherit the same first-operator anchor.
+pub fn append_to_chain_doc(chain_doc: Doc, suffix: Doc) -> Doc {
+    match chain_doc {
+        Doc::Concat(mut docs) => {
+            if let Some(Doc::AlignCurrent(contents)) = docs.last_mut() {
+                let aligned = std::mem::replace(contents, Box::new(Doc::Empty));
+                **contents = concat(vec![*aligned, suffix]);
+                Doc::Concat(docs)
+            } else {
+                concat(vec![Doc::Concat(docs), suffix])
+            }
+        }
+        Doc::AlignCurrent(contents) => align_current(concat(vec![*contents, suffix])),
+        other => concat(vec![other, suffix]),
+    }
+}
+
+/// Finds the innermost receiver edge in a CallNode chain. A child is a
+/// direct receiver only when the source immediately after that child's range
+/// (ignoring whitespace) begins with `.` or `&.`.
+fn first_call_operator_anchor(
+    node: &Node,
+    source_text: &str,
+    range_start: usize,
+    range_end: usize,
+) -> Option<(usize, usize)> {
+    if matches!(node.node_type, NodeType::CallNode) {
+        let node_end = node.location.end_offset.min(range_end);
+        for child in &node.children {
+            let child_end = child.location.end_offset;
+            if child_end < range_start || child_end >= node_end {
+                continue;
+            }
+            let gap = source_text.get(child_end - range_start..node_end - range_start)?;
+            let trimmed = gap.trim_start_matches([' ', '\t', '\r', '\n']);
+            if is_chain_continuation(trimmed) {
+                let operator_start = child_end + (gap.len() - trimmed.len());
+                return first_call_operator_anchor(child, source_text, range_start, range_end)
+                    .or(Some((child_end, operator_start)));
+            }
+        }
+    }
+
+    node.children.iter().find_map(|child| {
+        if child.location.start_offset < range_start || child.location.end_offset > range_end {
+            None
+        } else {
+            first_call_operator_anchor(child, source_text, range_start, range_end)
+        }
+    })
 }
 
 /// `reformat_chain_doc` with the shared fallback: verbatim source text,
 /// stripped of one trailing newline.
-pub fn chain_doc_or_verbatim(source_text: &str) -> Doc {
-    reformat_chain_doc(source_text)
+pub fn chain_doc_or_verbatim(node: &Node, source_text: &str) -> Doc {
+    reformat_chain_doc(node, source_text)
         .unwrap_or_else(|| text(strip_one_trailing_newline(source_text).to_string()))
 }
 
@@ -824,28 +910,54 @@ mod tests {
         printer.print(&doc)
     }
 
+    fn call_chain_node(source: &str) -> Node {
+        let operator = source
+            .find("&.")
+            .or_else(|| source.find('.'))
+            .unwrap_or(source.len());
+        let receiver_end = source[..operator].trim_end().len();
+        let receiver = Node {
+            node_type: NodeType::LocalVariableReadNode,
+            location: Location::new(1, 0, 1, receiver_end, 0, receiver_end),
+            children: Vec::new(),
+            metadata: HashMap::new(),
+            comments: Vec::new(),
+            formatting: FormattingInfo::default(),
+        };
+        Node {
+            node_type: NodeType::CallNode,
+            location: Location::new(1, 0, source.lines().count(), 0, 0, source.len()),
+            children: vec![receiver],
+            metadata: HashMap::new(),
+            comments: Vec::new(),
+            formatting: FormattingInfo::default(),
+        }
+    }
+
     #[test]
     fn test_reformat_chain_doc_single_line() {
-        assert!(reformat_chain_doc("foo.bar.baz").is_none());
+        let input = "foo.bar.baz";
+        assert!(reformat_chain_doc(&call_chain_node(input), input).is_none());
     }
 
     #[test]
     fn test_reformat_chain_doc_multiline_chain() {
         let input = "foo.bar\n                  .baz\n                  .qux";
-        let doc = reformat_chain_doc(input).unwrap();
-        assert_eq!(print(doc), "foo.bar\n  .baz\n  .qux\n");
+        let doc = reformat_chain_doc(&call_chain_node(input), input).unwrap();
+        assert_eq!(print(doc), "foo.bar\n   .baz\n   .qux\n");
     }
 
     #[test]
     fn test_reformat_chain_doc_safe_navigation() {
         let input = "foo&.bar\n                  &.baz";
-        let doc = reformat_chain_doc(input).unwrap();
-        assert_eq!(print(doc), "foo&.bar\n  &.baz\n");
+        let doc = reformat_chain_doc(&call_chain_node(input), input).unwrap();
+        assert_eq!(print(doc), "foo&.bar\n   &.baz\n");
     }
 
     #[test]
     fn test_reformat_chain_doc_no_chain() {
-        assert!(reformat_chain_doc("foo(\n  arg1,\n  arg2\n)").is_none());
+        let input = "foo(\n  arg1,\n  arg2\n)";
+        assert!(reformat_chain_doc(&call_chain_node(input), input).is_none());
     }
 
     #[test]
@@ -854,39 +966,39 @@ mod tests {
         // inputs of the same chain print identically.
         let aligned = "foo.bar\n                  .baz";
         let flush = "foo.bar\n.baz";
-        let a = print(reformat_chain_doc(aligned).unwrap());
-        let b = print(reformat_chain_doc(flush).unwrap());
+        let a = print(reformat_chain_doc(&call_chain_node(aligned), aligned).unwrap());
+        let b = print(reformat_chain_doc(&call_chain_node(flush), flush).unwrap());
         assert_eq!(a, b);
-        assert_eq!(a, "foo.bar\n  .baz\n");
+        assert_eq!(a, "foo.bar\n   .baz\n");
     }
 
     #[test]
     fn test_reformat_chain_doc_argument_lines_stay_relative_to_chain() {
         let input = "u = User.all\n      .select(\n        :id,\n      )\n      .to_a";
-        let doc = reformat_chain_doc(input).unwrap();
+        let doc = reformat_chain_doc(&call_chain_node(input), input).unwrap();
         assert_eq!(
             print(doc),
-            "u = User.all\n  .select(\n    :id,\n  )\n  .to_a\n"
+            "u = User.all\n        .select(\n          :id,\n        )\n        .to_a\n"
         );
     }
 
     #[test]
     fn test_reformat_chain_doc_keeps_plain_heredoc_body_verbatim() {
         let input = "result = base\n      .where(<<SQL)\n        a = 1\nSQL\n      .order(:id)";
-        let doc = reformat_chain_doc(input).unwrap();
+        let doc = reformat_chain_doc(&call_chain_node(input), input).unwrap();
         assert_eq!(
             print(doc),
-            "result = base\n  .where(<<SQL)\n        a = 1\nSQL\n  .order(:id)\n"
+            "result = base\n             .where(<<SQL)\n        a = 1\nSQL\n             .order(:id)\n"
         );
     }
 
     #[test]
     fn test_reformat_chain_doc_stacked_heredoc_openers() {
         let input = "r = base\n      .merge(<<-A, <<~\"B\")\n        one\n      A\n        two\n      B\n      .to_a";
-        let doc = reformat_chain_doc(input).unwrap();
+        let doc = reformat_chain_doc(&call_chain_node(input), input).unwrap();
         assert_eq!(
             print(doc),
-            "r = base\n  .merge(<<-A, <<~\"B\")\n        one\n      A\n        two\n      B\n  .to_a\n"
+            "r = base\n        .merge(<<-A, <<~\"B\")\n        one\n      A\n        two\n      B\n        .to_a\n"
         );
     }
 }

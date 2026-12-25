@@ -245,6 +245,14 @@ impl<'a> Printer<'a> {
                 });
             }
 
+            Doc::AlignCurrent(contents) => {
+                commands.push(PrintCommand {
+                    indent: self.pos,
+                    mode: cmd.mode,
+                    doc: contents,
+                });
+            }
+
             Doc::LineSuffix(contents) => {
                 // For now, just print inline. Proper line suffix handling
                 // would buffer these until end of line.
@@ -369,6 +377,12 @@ impl<'a> Printer<'a> {
                     stack.push((contents, indent + n, mode));
                 }
 
+                Doc::AlignCurrent(contents) => {
+                    let current_column =
+                        self.config.formatting.line_length.saturating_sub(remaining) + width;
+                    stack.push((contents, current_column, mode));
+                }
+
                 Doc::LineSuffix(contents) => {
                     stack.push((contents, indent, mode));
                 }
@@ -469,6 +483,29 @@ mod tests {
         ]);
         let result = print_doc(&doc);
         assert_eq!(result, "def foo\n  body\nend\n");
+    }
+
+    #[test]
+    fn test_print_align_current() {
+        let doc = concat(vec![
+            text("prefix."),
+            align_current(concat(vec![text("call"), hardline(), text("next")])),
+        ]);
+        let result = print_doc(&doc);
+        assert_eq!(result, "prefix.call\n       next\n");
+    }
+
+    #[test]
+    fn test_print_align_current_participates_in_fits() {
+        let config = Config::default();
+        let anchor = config.formatting.line_length - 5;
+        let prefix = "a".repeat(anchor);
+        let doc = concat(vec![
+            text(&prefix),
+            align_current(concat(vec![line(), text("0123456789")])),
+        ]);
+        let printer = Printer::new(&config);
+        assert!(!printer.fits(&doc, 0, config.formatting.line_length, Mode::Flat));
     }
 
     #[test]

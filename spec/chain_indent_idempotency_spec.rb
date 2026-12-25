@@ -15,8 +15,8 @@ RSpec.describe Rfmt, 'chain indent idempotency on misindented input' do
     expected = <<~RUBY
       def index
         @posts = Post.published
-          .includes(:author)
-          .order(created_at: :desc)
+                     .includes(:author)
+                     .order(created_at: :desc)
       end
     RUBY
 
@@ -35,8 +35,8 @@ RSpec.describe Rfmt, 'chain indent idempotency on misindented input' do
     expected = <<~RUBY
       def index
         @posts = Post.published
-          .includes(:author)
-          .order(created_at: :desc)
+                     .includes(:author)
+                     .order(created_at: :desc)
       end
     RUBY
 
@@ -82,8 +82,8 @@ RSpec.describe Rfmt, 'chain indent idempotency on misindented input' do
         class PostsController
           def index
             @posts = Post.published
-              .includes(:author)
-              .page(params[:page])
+                         .includes(:author)
+                         .page(params[:page])
           end
         end
       end

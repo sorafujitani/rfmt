@@ -6,14 +6,14 @@
 //! - Method chains: `foo.bar.baz`
 
 use crate::ast::{Node, NodeType};
-use crate::doc::{align, concat, hardline, indent, text, Doc};
+use crate::doc::{concat, hardline, indent, text, Doc};
 use crate::error::Result;
 use crate::format::context::FormatContext;
 use crate::format::registry::RuleRegistry;
 use crate::format::rule::{
-    chain_doc_or_verbatim, format_child, format_comments_before_end, format_leading_comments,
-    format_statements, format_trailing_comment, mark_comments_in_range_emitted, reformat_chain_doc,
-    FormatRule,
+    append_to_chain_doc, chain_doc_or_verbatim, format_child, format_comments_before_end,
+    format_leading_comments, format_statements, format_trailing_comment,
+    mark_comments_in_range_emitted, reformat_chain_doc, FormatRule,
 };
 
 /// Rule for formatting method calls.
@@ -112,7 +112,7 @@ fn format_call(node: &Node, ctx: &mut FormatContext, registry: &RuleRegistry) ->
         // the full `trim_end` here would instead eat a blank separator line
         // that legitimately belongs between statements.
         if let Some(source_text) = ctx.extract_source(node) {
-            docs.push(chain_doc_or_verbatim(source_text));
+            docs.push(chain_doc_or_verbatim(node, source_text));
         }
 
         // Mark comments in this range as emitted (they're in source extraction)
@@ -135,22 +135,20 @@ fn format_call(node: &Node, ctx: &mut FormatContext, registry: &RuleRegistry) ->
     // reformatting. Track whether reformatting actually fired so the block
     // body can be re-aligned to match the chain's new depth.
     let call_end_offset = block_node.location.start_offset;
-    let chain_reformatted = if let Some(call_text) = ctx
+    let mut call_doc = None;
+    let chain_doc = if let Some(call_text) = ctx
         .source()
         .get(node.location.start_offset..call_end_offset)
     {
-        match reformat_chain_doc(call_text.trim_end()) {
-            Some(chain_doc) => {
-                docs.push(chain_doc);
-                true
-            }
+        match reformat_chain_doc(node, call_text.trim_end()) {
+            Some(chain_doc) => Some(chain_doc),
             None => {
-                docs.push(text(call_text.trim_end().to_string()));
-                false
+                call_doc = Some(text(call_text.trim_end().to_string()));
+                None
             }
         }
     } else {
-        false
+        None
     };
 
     // Mark comments in the call part (before block) as emitted
@@ -161,20 +159,19 @@ fn format_call(node: &Node, ctx: &mut FormatContext, registry: &RuleRegistry) ->
         block_node.location.start_line,
     );
 
-    // Format the block. When the receiver's chain was re-indented, the
-    // `do`-line ends up one level below `base_indent` instead of at
-    // `base_indent` itself, so the default `indent(body)` wrap inside the
-    // block formatter now places the body *at* the chain depth rather than
-    // one level below it (and the `end` keyword floats up to `base_indent`).
-    // Push both down with `Align` so the `do…end` body is indented relative
-    // to the chain's last line, matching what a human would write.
+    // Format the block. For a multiline chain, keep the block inside the
+    // chain's AlignCurrent region: its body is then one indent beyond the
+    // first operator and its closing delimiter returns to that anchor.
     let block_doc = match block_style {
         BlockStyle::DoEnd => format_do_end_block(block_node, ctx, registry)?,
         BlockStyle::Braces => format_brace_block(block_node, ctx, registry)?,
     };
-    if chain_reformatted {
-        docs.push(align(ctx.config().formatting.indent_width, block_doc));
+    if let Some(chain_doc) = chain_doc {
+        docs.push(append_to_chain_doc(chain_doc, block_doc));
     } else {
+        if let Some(call_doc) = call_doc {
+            docs.push(call_doc);
+        }
         docs.push(block_doc);
     }
 
