@@ -47,7 +47,7 @@ module Rfmt
 
       def path_inside?(path, root)
         relative = Pathname.new(path).relative_path_from(Pathname.new(root)).to_s
-        relative == '.' || !relative.start_with?('..')
+        relative != '..' && !relative.start_with?('../')
       rescue ArgumentError
         false
       end

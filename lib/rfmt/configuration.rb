@@ -30,24 +30,49 @@ module Rfmt
 
     # Get list of files to format based on include/exclude patterns
     def files_to_format(base_path: '.')
-      include_patterns = @config['include']
-      exclude_patterns = @config['exclude']
+      # Exclude patterns are matched against the paths rather than globbed:
+      # listing all of node_modules just to subtract it is slow.
+      Array(@config['include'])
+        .flat_map { |pattern| Dir.glob(pattern, base: base_path) }
+        .uniq
+        .reject { |path| excluded?(path) }
+        .map { |path| File.join(base_path, path) }
+        .select { |path| File.file?(path) }
+    end
 
-      included_files = include_patterns.flat_map { |pattern| Dir.glob(File.join(base_path, pattern)) }
-      excluded_files = exclude_patterns.flat_map { |pattern| Dir.glob(File.join(base_path, pattern)) }
+    # Get list of files to format below a directory. The patterns stay relative
+    # to the current directory, unless the directory lies outside of it.
+    def files_in(directory)
+      root = File.expand_path(directory)
+      return files_to_format(base_path: directory) unless root.start_with?(File.join(Dir.pwd, ''))
 
-      (included_files - excluded_files).select { |f| File.file?(f) }
+      files_to_format.select { |path| File.expand_path(path).start_with?(File.join(root, '')) }
     end
 
     private
+
+    def excluded?(path)
+      Array(@config['exclude']).any? do |pattern|
+        File.fnmatch?(pattern, path, File::FNM_PATHNAME | File::FNM_EXTGLOB)
+      end
+    end
+
+    # Keys without a value (`include:`) and an empty file keep the defaults
+    def load_file(file)
+      content = YAML.load_file(file) || {}
+      raise ConfigError, "Configuration file is not a mapping: #{file}" unless content.is_a?(Hash)
+
+      content.compact
+    rescue Psych::Exception => e
+      raise ConfigError, "Invalid YAML in configuration file: #{e.message}"
+    end
 
     def load_configuration(options)
       config = deep_dup(DEFAULT_CONFIG)
 
       # Load from file if specified
       if (file = options[:file] || options['file'])
-        file_config = YAML.load_file(file)
-        config = deep_merge(config, file_config)
+        config = deep_merge(config, load_file(file))
       end
 
       # Override with options

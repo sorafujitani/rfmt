@@ -2,9 +2,13 @@
 # frozen_string_literal: true
 
 # Suppress gem warnings for performance (saves ~2 seconds)
+verbose = $VERBOSE
 $VERBOSE = nil unless ENV['RFMT_VERBOSE']
 
 require 'rfmt/cli'
+
+# Kernel#warn prints nothing while $VERBOSE is nil, which would hide our errors
+$VERBOSE = verbose
 
 # Known subcommands - if first arg is not one of these, prepend 'format'
 SUBCOMMANDS = %w[format check version config cache init help].freeze

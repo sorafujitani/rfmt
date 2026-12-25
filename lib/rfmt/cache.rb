@@ -5,48 +5,48 @@ require 'fileutils'
 
 module Rfmt
   # Cache system for formatted files
-  # Uses mtime (modification time) to determine if formatting is needed
+  # A file is skipped while its mtime, its size and the fingerprint of the
+  # formatter that produced it are all unchanged.
   class Cache
     class CacheError < StandardError; end
 
     DEFAULT_CACHE_DIR = File.expand_path('~/.cache/rfmt').freeze
-    CACHE_VERSION = '1'
 
     attr_reader :cache_dir
 
-    def initialize(cache_dir: DEFAULT_CACHE_DIR)
+    # @param fingerprint [String, nil] Identifies everything besides the file
+    #   that affects its formatted output (rfmt version, configuration)
+    def initialize(cache_dir: DEFAULT_CACHE_DIR, fingerprint: nil)
       @cache_dir = cache_dir
+      @fingerprint = fingerprint
       @cache_data = {}
       ensure_cache_dir
       load_cache
     end
 
     # Check if file needs formatting
-    # Returns true if file mtime has changed or not in cache
+    # Returns true if the file or the formatter changed, or it is not in cache
     def needs_formatting?(file_path)
       return true unless File.exist?(file_path)
 
-      current_mtime = File.mtime(file_path).to_i
-      cached_mtime = @cache_data.dig(file_path, 'mtime')
-
-      current_mtime != cached_mtime
+      @cache_data[cache_key(file_path)] != entry_for(file_path)
     end
 
-    # Mark file as formatted with current mtime
+    # Mark file as formatted in its current state
     def mark_formatted(file_path)
       return unless File.exist?(file_path)
 
-      @cache_data[file_path] = {
-        'mtime' => File.mtime(file_path).to_i,
-        'formatted_at' => Time.now.to_i,
-        'version' => CACHE_VERSION
-      }
+      @cache_data[cache_key(file_path)] = entry_for(file_path)
     end
 
     # Save cache to disk
     def save
-      cache_file = File.join(@cache_dir, 'cache.json')
-      File.write(cache_file, JSON.pretty_generate(@cache_data))
+      # Written aside and renamed so that a concurrent run never reads half a file
+      tmp_path = "#{cache_file}.#{Process.pid}.tmp"
+      File.write(tmp_path, JSON.generate(@cache_data))
+      File.rename(tmp_path, cache_file)
+    ensure
+      FileUtils.rm_f(tmp_path) if tmp_path
     end
 
     # Clear all cache data
@@ -57,7 +57,7 @@ module Rfmt
 
     # Remove cache for specific file
     def invalidate(file_path)
-      @cache_data.delete(file_path)
+      @cache_data.delete(cache_key(file_path))
     end
 
     # Get cache statistics
@@ -82,6 +82,25 @@ module Rfmt
 
     private
 
+    def cache_file
+      File.join(@cache_dir, 'cache.json')
+    end
+
+    # The cache is shared by all projects, so relative paths would collide
+    def cache_key(file_path)
+      File.expand_path(file_path)
+    end
+
+    # Full-resolution mtime: an edit within the same second must be noticed
+    def entry_for(file_path)
+      stat = File.stat(file_path)
+      {
+        'mtime' => stat.mtime.strftime('%s.%N'),
+        'size' => stat.size,
+        'fingerprint' => @fingerprint
+      }
+    end
+
     def ensure_cache_dir
       FileUtils.mkdir_p(@cache_dir)
     rescue StandardError => e
@@ -89,11 +108,10 @@ module Rfmt
     end
 
     def load_cache
-      cache_file = File.join(@cache_dir, 'cache.json')
       return unless File.exist?(cache_file)
 
-      content = File.read(cache_file)
-      @cache_data = JSON.parse(content)
+      content = JSON.parse(File.read(cache_file, encoding: Encoding::UTF_8))
+      @cache_data = content if content.is_a?(Hash)
     rescue JSON::ParserError => e
       warn "Warning: Failed to parse cache file, starting with empty cache: #{e.message}"
       @cache_data = {}
@@ -103,7 +121,6 @@ module Rfmt
     end
 
     def cache_size
-      cache_file = File.join(@cache_dir, 'cache.json')
       return 0 unless File.exist?(cache_file)
 
       File.size(cache_file)

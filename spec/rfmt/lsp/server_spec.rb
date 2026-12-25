@@ -86,6 +86,18 @@ RSpec.describe Rfmt::LSP::Server do
       expect(edit['newText']).to include("    42\n")
     end
 
+    it 'counts the end of the document in UTF-16 code units' do
+      range = Rfmt::LSP::Formatter.full_document_range("a = 1\nx = '😀' ")
+
+      expect(range[:end]).to eq({ line: 1, character: 9 })
+    end
+
+    it 'decodes percent-encoded paths as UTF-8' do
+      path = Rfmt::LSP::URI.file_uri_to_path('file:///tmp/%E3%81%82/a.rb')
+
+      expect(path).to eq('/tmp/あ/a.rb')
+    end
+
     it 'returns no edits when formatting fails' do
       server, output = build_server
       uri = file_uri('/tmp/broken.rb')

@@ -66,6 +66,92 @@ RSpec.describe Rfmt::CLI do
     end
   end
 
+  describe 'command line' do
+    require 'open3'
+    require 'rbconfig'
+
+    # A separate process: exit status, muted output and locale are what users see
+    def rfmt(*args, env: {})
+      command = [RbConfig.ruby, '-I', File.expand_path('../lib', __dir__), File.expand_path('../exe/rfmt', __dir__)]
+      output, status = Open3.capture2e(env, *command, '--cache-dir', File.join(@dir, 'cache'), *args, chdir: @dir)
+      [output.force_encoding(Encoding::UTF_8), status.exitstatus]
+    end
+
+    def check(*args, **options)
+      rfmt('--check', *args, **options)
+    end
+
+    def write(name, content)
+      path = File.join(@dir, name)
+      FileUtils.mkdir_p(File.dirname(path))
+      File.write(path, content)
+    end
+
+    around do |example|
+      Dir.mktmpdir do |dir|
+        @dir = dir
+        example.run
+      end
+    end
+
+    it 'formats and checks directories' do
+      write('app/a.rb', "if a\nb\nend\n")
+      write('b.rb', "if a\nb\nend\n")
+
+      expect(rfmt('app').last).to eq(0)
+      expect(File.read(File.join(@dir, 'app/a.rb'))).to eq("if a\n  b\nend\n")
+
+      output, status = check('.')
+      expect(output).to include('./b.rb needs formatting').and include('1 file(s)')
+      expect(status).to eq(1)
+    end
+
+    it 'checks again after the configuration changed' do
+      write('a.rb', "if a\n  b\nend\n")
+      expect(check('a.rb').last).to eq(0)
+
+      write('.rfmt.yml', "formatting:\n  indent_width: 4\n")
+      expect(check('a.rb').last).to eq(1)
+    end
+
+    it 'still reports errors and failures in quiet mode' do
+      expect(check('--quiet', 'missing.rb')).to match([/No such file/, 1])
+
+      write('a.rb', "if a\nb\nend\n")
+      expect(check('--quiet', 'a.rb')).to match([/a\.rb needs formatting/, 1])
+    end
+
+    it 'reports a broken configuration file' do
+      write('.rfmt.yml', "a: [\n")
+      write('a.rb', "x = 1\n")
+
+      expect(rfmt('a.rb')).to match([/Invalid YAML/, 1])
+    end
+
+    it 'reads files as UTF-8 whatever the locale' do
+      write('a.rb', "x = 'あ'\n")
+
+      expect(check('a.rb', env: { 'LC_ALL' => 'C' }).last).to eq(0)
+    end
+  end
+
+  describe '#check' do
+    it 'honors the options it shares with format' do
+      Dir.mktmpdir do |dir|
+        config_path = File.join(dir, 'four.yml')
+        File.write(config_path, "formatting:\n  indent_width: 4\n")
+        file = File.join(dir, 'a.rb')
+        File.write(file, "if a\n    b\nend\n")
+        args = [file, '--cache-dir', File.join(dir, 'cache')]
+
+        expect { described_class.start(['check', *args, '--config', config_path]) }.not_to raise_error
+        expect(File).to exist(File.join(dir, 'cache', 'cache.json'))
+        expect { described_class.start(['check', *args]) }.to raise_error(SystemExit)
+        expect(File.read(file)).to eq("if a\n    b\nend\n")
+      end
+    end
+  end
+
   describe '#config_cmd' do
     it 'shows the effective formatter configuration' do
       Dir.mktmpdir do |dir|

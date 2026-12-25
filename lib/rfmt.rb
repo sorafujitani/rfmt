@@ -55,7 +55,7 @@ module Rfmt
   # @param path [String] Path to Ruby file
   # @return [String] Formatted Ruby code
   def self.format_file(path)
-    source = File.read(path)
+    source = File.read(path, encoding: Encoding::UTF_8)
     format(source)
   rescue Errno::ENOENT
     raise Error, "File not found: #{path}"

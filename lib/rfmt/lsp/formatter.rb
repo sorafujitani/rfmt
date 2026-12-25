@@ -28,7 +28,8 @@ module Rfmt
           start: { line: 0, character: 0 },
           end: {
             line: lines.length - 1,
-            character: lines.last.length
+            # LSP positions count UTF-16 code units, not characters
+            character: lines.last.encode(Encoding::UTF_16LE).bytesize / 2
           }
         }
       end
