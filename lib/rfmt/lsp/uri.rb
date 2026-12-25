@@ -21,7 +21,8 @@ module Rfmt
       end
 
       def percent_decode(value)
-        value.gsub(/%[0-9A-Fa-f]{2}/) { |match| [match[1..].to_i(16)].pack('C') }
+        value.b.gsub(/%[0-9A-Fa-f]{2}/n) { |match| [match[1..].to_i(16)].pack('C') }
+             .force_encoding(Encoding::UTF_8)
       end
 
       def percent_encode(value)

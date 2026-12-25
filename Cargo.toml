@@ -11,3 +11,6 @@ resolver = "2"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+# macOS 27's dyld rejects the library after rustc's default release strip
+# ("mis-aligned LINKEDIT string pool"), which makes `require "rfmt"` fail.
+strip = "none"

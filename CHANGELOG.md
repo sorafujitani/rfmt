@@ -1,5 +1,46 @@
 ## [Unreleased]
 
+### Changed
+
+- Multi-line method chains now align continuation operators with the first call operator, and inline block assignments align their clauses with the right-hand-side opener
+- Comments no longer slow formatting down quadratically: a generated file with 8,000 comments went from 753 ms to 17 ms
+- The cache recognizes a file by its absolute path, full-resolution mtime, size, rfmt version and effective configuration; existing entries are re-checked once
+- `exclude` patterns are matched against the included files instead of being globbed, so large excluded trees are no longer listed a second time
+
+### Fixed
+
+Code that formatting used to drop or change:
+
+- `elsif`/`else` branches following an empty or comment-only `if`/`unless` branch were dropped
+- Block parameters on several lines, on the next line or with a `|` in a default value were lost or misread
+- A postfix `if`/`unless` after a multi-line `<<` statement was dropped
+- Trailing whitespace inside strings, heredocs and other literals was stripped, and re-indenting a chain changed the contents of multi-line strings
+- `class Foo <` with the superclass on the next line duplicated the superclass; `class Foo; bar` dropped the body
+- `def self::foo` was rewritten to `def self.foo`
+- Destructuring parameters, multi-line endless methods, multi-line `rescue` lists with comments, and a heredoc argument combined with a `do` block failed to format
+
+Comments:
+
+- Comments on `rescue` lines and inside multi-line conditions, superclasses and `case` subjects were duplicated
+- Comments at the end of a clause moved to another clause or to the end of the file, and `=begin`/`=end` blocks moved out of their method
+
+Command line and editors:
+
+- `rfmt .`, `rfmt check .` and `rfmt app/` work as documented; directories used to fail with "Is a directory"
+- `rfmt check` honors `--config`, `--diff`, `--quiet`, `--cache-dir`, `--no-cache`, `--parallel` and `--jobs` instead of silently ignoring them
+- `--quiet` reports errors, unformatted files and the summary instead of printing nothing
+- Unexpected errors print a message instead of exiting silently with status 1
+- The cache no longer hides edits made within the same second or skips files after a configuration change or rfmt upgrade
+- An empty configuration file, or a key without a value, falls back to the defaults, and an invalid file is reported clearly
+- Files matched by several `include` patterns are processed once
+- Non-ASCII files are read as UTF-8 regardless of the locale
+- LSP: edits cover the whole document when its last line has characters outside the BMP, and non-ASCII file URIs are decoded as UTF-8
+
+Build:
+
+- Require rb_sys 0.9.130 or later: earlier versions build an extension that macOS 27 refuses to load
+- The release build no longer strips the extension, because macOS 27 refuses to load the library that rustc strips
+
 ## [2.0.0.beta1] - 2026-07-22
 
 Parsing now happens natively in Rust. The Ruby-side Prism parse and JSON handoff have been replaced by the ruby-prism crate with prism statically linked into the extension; Ruby remains the CLI/LSP shell.

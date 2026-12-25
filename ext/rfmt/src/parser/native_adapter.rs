@@ -14,6 +14,7 @@ use crate::parser::RubyParser;
 use ruby_prism::{
     ArgumentsNode, ConstantId, Location as PrismLocation, Node as PrismNode, ParseResult, Visit,
 };
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 /// Parses Ruby source with the ruby-prism crate and converts it to the
@@ -53,8 +54,18 @@ impl RubyParser for NativeAdapter {
             )));
         }
 
-        let converter = Converter { index: &index };
+        let converter = Converter {
+            index: &index,
+            literal_lines: RefCell::new(Vec::new()),
+        };
         let mut root = converter.convert(&parse_result.node()).node;
+        let literal_lines = converter.literal_lines.into_inner();
+        if !literal_lines.is_empty() {
+            root.metadata.insert(
+                LITERAL_LINES_KEY.to_string(),
+                encode_line_ranges(literal_lines),
+            );
+        }
         // As in the bridge/PrismAdapter pipeline, all comments live in a flat
         // list on the root node; per-node comments stay empty.
         root.comments = root_comments(&parse_result, &index);
@@ -68,6 +79,21 @@ impl RubyParser for NativeAdapter {
         }
         Ok(root)
     }
+}
+
+/// Root metadata key holding the line ranges (`"3-5,9-9"`) whose first byte is
+/// already inside a string-like literal. Their leading whitespace is program
+/// data, so the formatter must not re-indent them.
+pub(crate) const LITERAL_LINES_KEY: &str = "literal_lines";
+
+fn encode_line_ranges(mut ranges: Vec<(usize, usize)>) -> String {
+    ranges.sort_unstable();
+    ranges.dedup();
+    ranges
+        .iter()
+        .map(|(start, end)| format!("{start}-{end}"))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// The bridge's serialize_ast_with_comments: every comment with its source
@@ -175,6 +201,9 @@ struct Converted {
 
 struct Converter<'a> {
     index: &'a LineIndex,
+    /// Collected while converting, because every prism node passes through
+    /// here exactly once, including those the internal tree has no node for.
+    literal_lines: RefCell<Vec<(usize, usize)>>,
 }
 
 impl Converter<'_> {
@@ -188,6 +217,7 @@ impl Converter<'_> {
         let multiline = start_line != end_line;
 
         let mut best = self.own_closing_candidate(node);
+        self.record_literal_lines(node);
         let mut children = Vec::new();
 
         match self.parts(node) {
@@ -285,10 +315,28 @@ impl Converter<'_> {
     /// Parity fixtures therefore stay shallower than the cap.
     fn subtree_closing(&self, node: &PrismNode<'_>) -> Option<ClosingCandidate> {
         let mut best = self.own_closing_candidate(node);
+        self.record_literal_lines(node);
         for child in direct_children(node) {
             fold_candidate(&mut best, self.subtree_closing(&child));
         }
         best
+    }
+
+    fn record_literal_lines(&self, node: &PrismNode<'_>) {
+        let Some((start, end)) = literal_content_range(node) else {
+            return;
+        };
+        // The first line starting at or after `start`, up to the line holding
+        // `end`: for heredocs that includes the terminator line, for quoted
+        // literals the line of the closing quote.
+        let first = 1 + self
+            .index
+            .line_starts
+            .partition_point(|&line_start| line_start < start);
+        let (last, _) = self.index.line_column(end);
+        if first <= last {
+            self.literal_lines.borrow_mut().push((first, last));
+        }
     }
 
     /// The bridge's per-type children extraction (prism_bridge.rb 199-432).
@@ -884,6 +932,38 @@ fn extract_metadata(node: &PrismNode<'_>) -> HashMap<String, String> {
                 };
                 metadata.insert("receiver".to_string(), value);
             }
+            if let Some(operator) = n.operator_loc() {
+                metadata.insert("receiver_operator".to_string(), slice_string(&operator));
+            }
+            let header_end = n
+                .rparen_loc()
+                .or_else(|| n.parameters().map(|p| p.location()))
+                .unwrap_or_else(|| n.name_loc())
+                .end_offset();
+            metadata.insert("header_end_offset".to_string(), header_end.to_string());
+            if n.equal_loc().is_some() {
+                metadata.insert("is_endless".to_string(), "true".to_string());
+            }
+        }
+        PrismNode::BeginNode { .. } => {
+            if node.as_begin_node().unwrap().begin_keyword_loc().is_some() {
+                metadata.insert("has_begin_keyword".to_string(), "true".to_string());
+            }
+        }
+        PrismNode::BlockNode { .. } => {
+            let n = node.as_block_node().unwrap();
+            // Numbered/`it` parameters have no `|...|` in the source.
+            if let Some(parameters) = n.parameters().and_then(|p| p.as_block_parameters_node()) {
+                let loc = parameters.location();
+                metadata.insert(
+                    "parameters_start_offset".to_string(),
+                    loc.start_offset().to_string(),
+                );
+                metadata.insert(
+                    "parameters_end_offset".to_string(),
+                    loc.end_offset().to_string(),
+                );
+            }
         }
         PrismNode::CallNode { .. } => {
             let n = node.as_call_node().unwrap();
@@ -910,6 +990,53 @@ fn extract_metadata(node: &PrismNode<'_>) -> HashMap<String, String> {
     }
 
     metadata
+}
+
+/// Byte range of the text that is program data in a string-like literal,
+/// excluding its delimiters. `None` for every other node, and for the wrapper
+/// of adjacent literals (`"a" "b"`), whose parts report their own ranges.
+pub(crate) fn literal_content_range(node: &PrismNode<'_>) -> Option<(usize, usize)> {
+    fn of(loc: PrismLocation<'_>) -> Option<(usize, usize)> {
+        Some((loc.start_offset(), loc.end_offset()))
+    }
+    fn interpolated(
+        parts: &ruby_prism::NodeList<'_>,
+        closing: Option<PrismLocation<'_>>,
+    ) -> Option<(usize, usize)> {
+        let start = parts.iter().next()?.location().start_offset();
+        Some((start, closing?.start_offset()))
+    }
+
+    match node {
+        PrismNode::StringNode { .. } => of(node.as_string_node()?.content_loc()),
+        PrismNode::XStringNode { .. } => of(node.as_x_string_node()?.content_loc()),
+        PrismNode::RegularExpressionNode { .. } => {
+            of(node.as_regular_expression_node()?.content_loc())
+        }
+        PrismNode::MatchLastLineNode { .. } => of(node.as_match_last_line_node()?.content_loc()),
+        PrismNode::SymbolNode { .. } => of(node.as_symbol_node()?.value_loc()?),
+        PrismNode::InterpolatedStringNode { .. } => {
+            let n = node.as_interpolated_string_node()?;
+            interpolated(&n.parts(), n.closing_loc())
+        }
+        PrismNode::InterpolatedXStringNode { .. } => {
+            let n = node.as_interpolated_x_string_node()?;
+            interpolated(&n.parts(), Some(n.closing_loc()))
+        }
+        PrismNode::InterpolatedSymbolNode { .. } => {
+            let n = node.as_interpolated_symbol_node()?;
+            interpolated(&n.parts(), n.closing_loc())
+        }
+        PrismNode::InterpolatedRegularExpressionNode { .. } => {
+            let n = node.as_interpolated_regular_expression_node()?;
+            interpolated(&n.parts(), Some(n.closing_loc()))
+        }
+        PrismNode::InterpolatedMatchLastLineNode { .. } => {
+            let n = node.as_interpolated_match_last_line_node()?;
+            interpolated(&n.parts(), Some(n.closing_loc()))
+        }
+        _ => None,
+    }
 }
 
 fn slice_string(loc: &PrismLocation<'_>) -> String {

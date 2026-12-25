@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require 'digest'
 require 'fileutils'
 require 'thor'
 
@@ -58,23 +59,36 @@ module Rfmt
 
     default_command :format
 
+    def initialize(*)
+      super
+      # Thor mutes `say` altogether when an option is named "quiet", but ours
+      # still has to report errors and the summary.
+      shell.define_singleton_method(:quiet?) { mute? }
+    end
+
     # Map -v and --version to version command
     map '-v' => 'version'
     map '--version' => 'version'
 
+    # Options shared by `format` and `check`
+    def self.processing_options
+      option :diff, type: :boolean, desc: 'Show diff of changes'
+      option :diff_format, type: :string, default: 'unified', desc: 'Diff format: unified, side_by_side, or color'
+      option :parallel, type: :boolean, desc: 'Use parallel processing (auto-disabled for <20 files)'
+      option :jobs, type: :numeric, desc: 'Number of parallel jobs (default: CPU count)'
+      option :cache, type: :boolean, default: true, desc: 'Use cache to skip unchanged files'
+      option :cache_dir, type: :string, desc: 'Cache directory (default: ~/.cache/rfmt)'
+      option :quiet, type: :boolean, aliases: '-q', desc: 'Minimal output (errors and summary only)'
+    end
+    private_class_method :processing_options
+
     desc 'format [FILES]', 'Format Ruby files (default command)'
     option :write, type: :boolean, default: true, desc: 'Write formatted output'
     option :check, type: :boolean, desc: "Check if files are formatted (don't write)"
-    option :diff, type: :boolean, desc: 'Show diff of changes'
-    option :diff_format, type: :string, default: 'unified', desc: 'Diff format: unified, side_by_side, or color'
-    option :parallel, type: :boolean, desc: 'Use parallel processing (auto-disabled for <20 files)'
-    option :jobs, type: :numeric, desc: 'Number of parallel jobs (default: CPU count)'
-    option :cache, type: :boolean, default: true, desc: 'Use cache to skip unchanged files'
-    option :cache_dir, type: :string, desc: 'Cache directory (default: ~/.cache/rfmt)'
-    option :quiet, type: :boolean, aliases: '-q', desc: 'Minimal output (errors and summary only)'
+    processing_options
     def format(*files)
       config = load_config
-      files = files.empty? ? config.files_to_format : files.flatten
+      files = files.empty? ? config.files_to_format : expand_directories(files.flatten, config)
 
       if files.empty?
         say 'No files to format', :yellow
@@ -86,7 +100,7 @@ module Rfmt
       files = filter_files_with_cache(files, cache)
 
       if files.empty?
-        say '✓ All files are already formatted (cached)', :cyan
+        say '✓ All files are already formatted (cached)', :cyan unless options[:quiet]
         return
       end
 
@@ -115,8 +129,9 @@ module Rfmt
     end
 
     desc 'check [FILES]', 'Check if files need formatting'
+    processing_options
     def check(*files)
-      invoke :format, files, check: true, write: false
+      invoke :format, files, options.merge(check: true, write: false)
     end
 
     desc 'version', 'Show version'
@@ -152,6 +167,12 @@ module Rfmt
     end
 
     private
+
+    def expand_directories(paths, config)
+      paths
+        .flat_map { |path| File.directory?(path) ? config.files_in(path) : path }
+        .uniq { |path| File.expand_path(path) }
+    end
 
     # Intelligently decide whether to use parallel processing
     def should_use_parallel?(files)
@@ -193,6 +214,8 @@ module Rfmt
       else
         Configuration.discover
       end
+    rescue Configuration::ConfigError => e
+      raise Thor::Error, e.message
     end
 
     # Fail fast once instead of repeating the same load error per file
@@ -210,7 +233,14 @@ module Rfmt
       return nil unless options[:cache]
 
       cache_opts = options[:cache_dir] ? { cache_dir: options[:cache_dir] } : {}
-      Cache.new(**cache_opts)
+      Cache.new(**cache_opts, fingerprint: formatter_fingerprint)
+    end
+
+    # Changes whenever already formatted files may come out differently
+    def formatter_fingerprint
+      Digest::SHA256.hexdigest("#{Rfmt.version_info}\n#{Rfmt.resolved_config(config_path: options[:config])}")
+    rescue Rfmt::Error => e
+      raise Thor::Error, e.message
     end
 
     def filter_files_with_cache(files, cache)
@@ -270,19 +300,15 @@ module Rfmt
 
     def format_single_file(file)
       start_time = Time.now
-      source = File.read(file)
+      # Ruby source is UTF-8 unless declared otherwise, whatever the locale
+      source = File.read(file, encoding: Encoding::UTF_8)
 
       formatted = Rfmt.format(source, config_path: options[:config])
-      changed = source != formatted
-
-      {
-        file: file,
-        changed: changed,
-        original: source,
-        formatted: formatted,
-        duration: Time.now - start_time,
-        error: nil
-      }
+      result = { file: file, changed: source != formatted, error: nil }
+      # Parallel workers send results over a pipe: leave unneeded text out
+      result.update(original: source, formatted: formatted) if result[:changed]
+      result[:duration] = Time.now - start_time
+      result
     rescue StandardError => e
       {
         file: file,

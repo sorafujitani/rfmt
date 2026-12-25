@@ -1,29 +1,24 @@
-//! CaseRule, WhenRule, CaseMatchRule, InRule - Formats Ruby case expressions
+//! CaseRule - Formats Ruby case expressions
 //!
 //! Handles:
 //! - case/when: `case x when ... end`
 //! - case/in: `case x in ... end` (pattern matching)
 
 use crate::ast::{Node, NodeType};
-use crate::doc::{concat, hardline, indent, text, Doc};
+use crate::doc::{concat, hardline, text, Doc};
 use crate::error::Result;
 use crate::format::context::FormatContext;
 use crate::format::registry::RuleRegistry;
 use crate::format::rule::{
-    format_leading_comments, format_statements, format_trailing_comment, FormatRule,
+    find_statements, format_clause_body, format_leading_comments, format_trailing_comment,
+    format_verbatim, mark_comments_in_range_emitted, ClauseEnd, FormatRule,
 };
 
-/// Rule for formatting case expressions.
+/// Rule for formatting case expressions, with `when` or `in` clauses.
+///
+/// The clauses have no rule of their own: where a clause's body ends depends
+/// on the clause that follows it.
 pub struct CaseRule;
-
-/// Rule for formatting when clauses.
-pub struct WhenRule;
-
-/// Rule for formatting case match expressions (Ruby 3.0+ pattern matching).
-pub struct CaseMatchRule;
-
-/// Rule for formatting in clauses (pattern matching).
-pub struct InRule;
 
 impl FormatRule for CaseRule {
     fn format(&self, node: &Node, ctx: &mut FormatContext, registry: &RuleRegistry) -> Result<Doc> {
@@ -31,248 +26,141 @@ impl FormatRule for CaseRule {
     }
 }
 
-impl FormatRule for WhenRule {
-    fn format(&self, node: &Node, ctx: &mut FormatContext, registry: &RuleRegistry) -> Result<Doc> {
-        format_when(node, ctx, registry)
-    }
+fn is_case_clause(node: &Node) -> bool {
+    matches!(
+        node.node_type,
+        NodeType::WhenNode | NodeType::InNode | NodeType::ElseNode
+    )
 }
 
-impl FormatRule for CaseMatchRule {
-    fn format(&self, node: &Node, ctx: &mut FormatContext, registry: &RuleRegistry) -> Result<Doc> {
-        format_case_match(node, ctx, registry)
-    }
-}
-
-impl FormatRule for InRule {
-    fn format(&self, node: &Node, ctx: &mut FormatContext, registry: &RuleRegistry) -> Result<Doc> {
-        format_in(node, ctx, registry)
-    }
-}
-
-/// Formats case expression
+/// Formats a case expression, for both `when` and `in` clauses
 fn format_case(node: &Node, ctx: &mut FormatContext, registry: &RuleRegistry) -> Result<Doc> {
-    let mut docs: Vec<Doc> = Vec::with_capacity(8);
+    let mut docs: Vec<Doc> = vec![
+        format_leading_comments(ctx, node.location.start_line),
+        text("case"),
+    ];
 
-    // Leading comments
-    let leading = format_leading_comments(ctx, node.location.start_line);
-    if !leading.is_empty() {
-        docs.push(leading);
+    let predicate = node.children.first().filter(|c| !is_case_clause(c));
+    let clauses: Vec<&Node> = node.children.iter().filter(|c| is_case_clause(c)).collect();
+
+    let mut header_line = node.location.start_line;
+    if let Some(predicate) = predicate {
+        docs.push(text(" "));
+        docs.push(format_verbatim(predicate, ctx));
+        header_line = predicate.location.end_line;
+    }
+    // In `case a when 1 then b end # c` the comment belongs to the `end`.
+    if clauses
+        .first()
+        .is_some_and(|clause| clause.location.start_line > header_line)
+    {
+        docs.push(format_trailing_comment(ctx, header_line));
     }
 
-    // "case" keyword
-    docs.push(text("case"));
-
-    // Find predicate (first child that isn't WhenNode or ElseNode)
-    let mut when_start_idx = 0;
-    if let Some(first_child) = node.children.first() {
-        if !matches!(
-            first_child.node_type,
-            NodeType::WhenNode | NodeType::ElseNode
-        ) {
-            // This is the predicate
-            if let Some(source_text) = ctx.extract_source(first_child) {
-                docs.push(text(" "));
-                docs.push(text(source_text));
-            }
-            when_start_idx = 1;
-        }
+    for (i, clause) in clauses.iter().enumerate() {
+        let clause_end = ClauseEnd::new(clauses.get(i + 1).copied(), node.location.end_line);
+        docs.push(hardline());
+        docs.push(format_case_clause(clause, clause_end, ctx, registry)?);
     }
 
-    // Emit when clauses and else
-    for child in node.children.iter().skip(when_start_idx) {
-        match &child.node_type {
-            NodeType::WhenNode => {
-                docs.push(hardline());
-                let when_doc = format_when(child, ctx, registry)?;
-                docs.push(when_doc);
-            }
-            NodeType::ElseNode => {
-                docs.push(hardline());
-                docs.push(text("else"));
-
-                // Emit else body
-                for else_child in &child.children {
-                    if matches!(else_child.node_type, NodeType::StatementsNode) {
-                        let body_doc = format_statements(else_child, ctx, registry)?;
-                        docs.push(indent(concat(vec![hardline(), body_doc])));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // End keyword
     docs.push(hardline());
     docs.push(text("end"));
-
-    // Trailing comment on end line
-    let trailing = format_trailing_comment(ctx, node.location.end_line);
-    if !trailing.is_empty() {
-        docs.push(trailing);
-    }
-
+    docs.push(format_trailing_comment(ctx, node.location.end_line));
     Ok(concat(docs))
 }
 
-/// Formats when clause
-fn format_when(node: &Node, ctx: &mut FormatContext, registry: &RuleRegistry) -> Result<Doc> {
-    let mut docs: Vec<Doc> = Vec::with_capacity(6);
+/// Formats a `when`, `in` or `else` clause
+fn format_case_clause(
+    node: &Node,
+    clause_end: ClauseEnd,
+    ctx: &mut FormatContext,
+    registry: &RuleRegistry,
+) -> Result<Doc> {
+    let start_line = node.location.start_line;
+    let statements = find_statements(&node.children);
 
-    // Leading comments
-    let leading = format_leading_comments(ctx, node.location.start_line);
-    if !leading.is_empty() {
-        docs.push(leading);
+    let mut docs: Vec<Doc> = vec![format_leading_comments(ctx, start_line)];
+
+    if matches!(node.node_type, NodeType::ElseNode) {
+        docs.push(text("else"));
+        docs.push(format_clause_body(
+            statements, start_line, clause_end, ctx, registry,
+        )?);
+        return Ok(concat(docs));
     }
 
-    docs.push(text("when "));
-
-    // Collect conditions (all children except StatementsNode)
-    let conditions: Vec<_> = node
+    let conditions: Vec<&Node> = node
         .children
         .iter()
         .filter(|c| !matches!(c.node_type, NodeType::StatementsNode))
         .collect();
+    let header_line = conditions
+        .last()
+        .map_or(start_line, |last| last.location.end_line);
 
-    // Emit conditions with comma separator
-    for (i, cond) in conditions.iter().enumerate() {
-        if let Some(source_text) = ctx.extract_source(cond) {
-            docs.push(text(source_text));
-            if i < conditions.len() - 1 {
-                docs.push(text(", "));
-            }
-        }
-    }
-
-    let statements = node
-        .children
-        .iter()
-        .find(|c| matches!(c.node_type, NodeType::StatementsNode));
-
-    let is_single_line = node.location.start_line == node.location.end_line;
-
-    if is_single_line {
-        // Inline style: when X then Y
-        if let Some(statements) = statements {
-            if let Some(source_text) = ctx.extract_source(statements) {
-                docs.push(text(" then "));
-                docs.push(text(source_text));
-            }
-        }
+    docs.push(text(if matches!(node.node_type, NodeType::InNode) {
+        "in "
     } else {
-        // Multi-line style: when X\n  Y
-        if let Some(statements) = statements {
-            let body_doc = format_statements(statements, ctx, registry)?;
-            docs.push(indent(concat(vec![hardline(), body_doc])));
+        "when "
+    }));
+    docs.push(format_conditions(&conditions, start_line, header_line, ctx));
+
+    // Inline style: `when X then Y`
+    let is_single_line = start_line == node.location.end_line;
+    match statements {
+        Some(statements) if is_single_line => {
+            docs.push(text(" then "));
+            docs.push(format_verbatim(statements, ctx));
+            docs.push(format_clause_body(
+                None,
+                header_line,
+                clause_end,
+                ctx,
+                registry,
+            )?);
         }
+        _ => docs.push(format_clause_body(
+            statements,
+            header_line,
+            clause_end,
+            ctx,
+            registry,
+        )?),
     }
 
     Ok(concat(docs))
 }
 
-/// Formats case match expression (Ruby 3.0+ pattern matching)
-fn format_case_match(node: &Node, ctx: &mut FormatContext, registry: &RuleRegistry) -> Result<Doc> {
-    let mut docs: Vec<Doc> = Vec::with_capacity(8);
+/// Joins a clause's conditions with commas on one line, unless comments
+/// between them rule that out.
+fn format_conditions(
+    conditions: &[&Node],
+    start_line: usize,
+    end_line: usize,
+    ctx: &mut FormatContext,
+) -> Doc {
+    let (Some(first), Some(last)) = (conditions.first(), conditions.last()) else {
+        return Doc::Empty;
+    };
 
-    // Leading comments
-    let leading = format_leading_comments(ctx, node.location.start_line);
-    if !leading.is_empty() {
-        docs.push(leading);
+    if ctx.has_comments_in_range(start_line, end_line) {
+        let source_text = ctx
+            .source()
+            .get(first.location.start_offset..last.location.end_offset)
+            .unwrap_or_default();
+        let doc = text(source_text);
+        mark_comments_in_range_emitted(ctx, start_line, end_line);
+        return doc;
     }
 
-    // "case" keyword
-    docs.push(text("case"));
-
-    // Find predicate (first child that isn't InNode or ElseNode)
-    let mut in_start_idx = 0;
-    if let Some(first_child) = node.children.first() {
-        if !matches!(first_child.node_type, NodeType::InNode | NodeType::ElseNode) {
-            // This is the predicate
-            if let Some(source_text) = ctx.extract_source(first_child) {
-                docs.push(text(" "));
-                docs.push(text(source_text));
-            }
-            in_start_idx = 1;
+    let mut docs: Vec<Doc> = Vec::with_capacity(conditions.len() * 2);
+    for (i, condition) in conditions.iter().enumerate() {
+        if i > 0 {
+            docs.push(text(", "));
         }
+        docs.push(format_verbatim(condition, ctx));
     }
-
-    // Emit in clauses and else
-    for child in node.children.iter().skip(in_start_idx) {
-        match &child.node_type {
-            NodeType::InNode => {
-                docs.push(hardline());
-                let in_doc = format_in(child, ctx, registry)?;
-                docs.push(in_doc);
-            }
-            NodeType::ElseNode => {
-                docs.push(hardline());
-                docs.push(text("else"));
-
-                // Emit else body
-                for else_child in &child.children {
-                    if matches!(else_child.node_type, NodeType::StatementsNode) {
-                        let body_doc = format_statements(else_child, ctx, registry)?;
-                        docs.push(indent(concat(vec![hardline(), body_doc])));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // End keyword
-    docs.push(hardline());
-    docs.push(text("end"));
-
-    // Trailing comment on end line
-    let trailing = format_trailing_comment(ctx, node.location.end_line);
-    if !trailing.is_empty() {
-        docs.push(trailing);
-    }
-
-    Ok(concat(docs))
-}
-
-/// Formats in clause (pattern matching)
-fn format_in(node: &Node, ctx: &mut FormatContext, registry: &RuleRegistry) -> Result<Doc> {
-    let mut docs: Vec<Doc> = Vec::with_capacity(6);
-
-    // Leading comments
-    let leading = format_leading_comments(ctx, node.location.start_line);
-    if !leading.is_empty() {
-        docs.push(leading);
-    }
-
-    docs.push(text("in "));
-
-    // First child is the pattern
-    if let Some(pattern) = node.children.first() {
-        if let Some(source_text) = ctx.extract_source(pattern) {
-            docs.push(text(source_text));
-        }
-    }
-
-    let is_single_line = node.location.start_line == node.location.end_line;
-
-    if is_single_line {
-        // Inline style: in X then Y
-        if let Some(statements) = node.children.get(1) {
-            if let Some(source_text) = ctx.extract_source(statements) {
-                docs.push(text(" then "));
-                docs.push(text(source_text));
-            }
-        }
-    } else {
-        // Multi-line style: in X\n  Y
-        if let Some(statements) = node.children.get(1) {
-            if matches!(statements.node_type, NodeType::StatementsNode) {
-                let body_doc = format_statements(statements, ctx, registry)?;
-                docs.push(indent(concat(vec![hardline(), body_doc])));
-            }
-        }
-    }
-
-    Ok(concat(docs))
+    concat(docs)
 }
 
 #[cfg(test)]

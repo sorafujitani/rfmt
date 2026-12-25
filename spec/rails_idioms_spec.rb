@@ -81,10 +81,10 @@ RSpec.describe Rfmt, 'Rails idioms' do
         class Queries
           def run
             User.active
-              .where(role: :admin)
-              .each do |u|
-                puts u.name
-              end
+                .where(role: :admin)
+                .each do |u|
+                  puts u.name
+                end
           end
         end
       RUBY

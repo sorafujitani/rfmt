@@ -216,7 +216,7 @@ $ rfmt --quiet app/
 ✓ 3 files formatted
 ```
 
-**Verbose mode** (`--verbose` or `-v`):
+**Verbose mode** (`--verbose`):
 ```bash
 $ rfmt --verbose app/
 Processing 25 file(s)...

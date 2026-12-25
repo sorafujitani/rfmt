@@ -2,367 +2,176 @@
 //!
 //! Handles:
 //! - Explicit begin...end blocks
-//! - Implicit begin wrapping method body with rescue/ensure
+//! - Implicit begin wrapping a def/class/block body with rescue/else/ensure
 
 use crate::ast::{Node, NodeType};
-use crate::doc::{concat, hardline, indent, text, Doc};
+use crate::doc::{concat, hardline, text, Doc};
 use crate::error::Result;
 use crate::format::context::FormatContext;
 use crate::format::registry::RuleRegistry;
 use crate::format::rule::{
-    format_child, format_leading_comments, format_statements, format_trailing_comment, FormatRule,
+    find_statements, format_clause_body, format_leading_comments, format_trailing_comment,
+    format_verbatim_statement, mark_comments_in_range_emitted, ClauseEnd, FormatRule,
 };
 
-/// True when this BeginNode represents an implicit begin (the source does not
-/// start with the `begin` keyword) AND carries at least one rescue/else/ensure
-/// clause. Such bodies need the rescue/else/ensure keywords emitted at the
-/// outer (e.g. `def`) indent level rather than at the body indent level.
-pub(crate) fn is_implicit_begin_with_clauses(node: &Node, ctx: &FormatContext) -> bool {
-    if node.node_type != NodeType::BeginNode {
-        return false;
-    }
-    let has_clause = node.children.iter().any(|c| {
-        matches!(
-            c.node_type,
-            NodeType::RescueNode | NodeType::EnsureNode | NodeType::ElseNode
-        )
-    });
-    if !has_clause {
-        return false;
-    }
-    ctx.extract_source(node)
-        .map(|s| !s.trim_start().starts_with("begin"))
-        .unwrap_or(false)
-}
-
-/// Emits the body of a construct (def/class/module/block) whose body is an
-/// implicit BeginNode with rescue/else/ensure clauses.
-///
-/// The returned Doc is meant to sit between the opening line (e.g. `def foo`)
-/// and a trailing `hardline + text("end")` emitted by the caller. Body
-/// statements are wrapped in `indent`, while rescue/else/ensure clause
-/// keywords are emitted at the caller's current indent level so that they
-/// align with the opener instead of the body.
-pub(crate) fn format_implicit_begin_body(
-    node: &Node,
-    ctx: &mut FormatContext,
-    registry: &RuleRegistry,
-) -> Result<Doc> {
-    let mut body_children: Vec<&Node> = Vec::new();
-    let mut clause_children: Vec<&Node> = Vec::new();
-
-    for child in &node.children {
-        match child.node_type {
-            NodeType::RescueNode | NodeType::EnsureNode | NodeType::ElseNode => {
-                clause_children.push(child);
-            }
-            _ => {
-                body_children.push(child);
-            }
-        }
-    }
-
-    let mut docs: Vec<Doc> = Vec::with_capacity(clause_children.len() * 2 + 2);
-
-    if !body_children.is_empty() {
-        let mut body_docs: Vec<Doc> = Vec::with_capacity(body_children.len() * 2 + 1);
-        body_docs.push(hardline());
-        for (i, child) in body_children.iter().enumerate() {
-            if i > 0 {
-                body_docs.push(hardline());
-            }
-            body_docs.push(format_child(child, ctx, registry)?);
-        }
-        docs.push(indent(concat(body_docs)));
-    }
-
-    for clause in clause_children {
-        docs.push(hardline());
-        docs.push(format_begin_clause(clause, ctx, registry)?);
-    }
-
-    Ok(concat(docs))
-}
-
-/// Emits a rescue/else/ensure clause the way the enclosing begin expects.
-///
-/// `format_child` sends ElseNode to `FallbackRule`, which slices the source
-/// between `else` and the next keyword — but Prism's `ElseNode.location`
-/// stretches into the *following* clause's keyword (`ensure`, or the
-/// begin's `end`). Emitting that slice as-is duplicates whichever keyword
-/// comes after, producing e.g. `else\n  y\nensure\nensure\n  z\nend` or
-/// `else\n  y\nend\nend`. Handle ElseNode explicitly so we emit only
-/// `else\n  body` and let the caller (or the subsequent EnsureRule) write
-/// the following keyword.
-fn format_begin_clause(
-    clause: &Node,
-    ctx: &mut FormatContext,
-    registry: &RuleRegistry,
-) -> Result<Doc> {
-    if !matches!(clause.node_type, NodeType::ElseNode) {
-        return format_child(clause, ctx, registry);
-    }
-
-    let mut docs: Vec<Doc> = Vec::with_capacity(3);
-    docs.push(text("else"));
-    for child in &clause.children {
-        if matches!(child.node_type, NodeType::StatementsNode) {
-            let body_doc = format_statements(child, ctx, registry)?;
-            docs.push(indent(concat(vec![hardline(), body_doc])));
-        }
-    }
-    Ok(concat(docs))
-}
-
 /// Rule for formatting begin/rescue/ensure blocks.
+///
+/// Rescue and ensure clauses have no rule of their own: they only make sense
+/// together with the clause that follows them.
 pub struct BeginRule;
-
-/// Rule for formatting rescue clauses.
-pub struct RescueRule;
-
-/// Rule for formatting ensure clauses.
-pub struct EnsureRule;
 
 impl FormatRule for BeginRule {
     fn format(&self, node: &Node, ctx: &mut FormatContext, registry: &RuleRegistry) -> Result<Doc> {
-        format_begin(node, ctx, registry)
+        if !has_begin_keyword(node) {
+            return Ok(format_verbatim_statement(node, ctx));
+        }
+
+        let start_line = node.location.start_line;
+        let end_line = node.location.end_line;
+        Ok(concat(vec![
+            format_leading_comments(ctx, start_line),
+            text("begin"),
+            format_begin_body(node, start_line, end_line, ctx, registry)?,
+            hardline(),
+            text("end"),
+            format_trailing_comment(ctx, end_line),
+        ]))
     }
 }
 
-impl FormatRule for RescueRule {
-    fn format(&self, node: &Node, ctx: &mut FormatContext, registry: &RuleRegistry) -> Result<Doc> {
-        format_rescue(node, ctx, registry, 0)
-    }
+/// False for the BeginNode prism wraps around the body of a def/class/block
+/// that has rescue/else/ensure clauses. The source text cannot tell the two
+/// apart, as such a body may itself start with a nested `begin`.
+fn has_begin_keyword(node: &Node) -> bool {
+    node.metadata.contains_key("has_begin_keyword")
 }
 
-impl FormatRule for EnsureRule {
-    fn format(&self, node: &Node, ctx: &mut FormatContext, registry: &RuleRegistry) -> Result<Doc> {
-        format_ensure(node, ctx, registry, 0)
-    }
-}
-
-/// Formats begin block
-fn format_begin(node: &Node, ctx: &mut FormatContext, registry: &RuleRegistry) -> Result<Doc> {
-    // Check if this is an explicit begin block by looking at source
-    let is_explicit_begin = ctx
-        .extract_source(node)
-        .map(|s| s.trim_start().starts_with("begin"))
-        .unwrap_or(false);
-
-    if is_explicit_begin {
-        format_explicit_begin(node, ctx, registry)
-    } else {
-        // Implicit begin - emit children directly
-        format_implicit_begin(node, ctx, registry)
-    }
-}
-
-/// Formats explicit begin...end block
-fn format_explicit_begin(
+/// Formats everything between the opening line and the closing `end`.
+///
+/// Body statements are indented while the rescue/else/ensure keywords stay at
+/// the caller's indent level, so that they align with the opener.
+///
+/// # Arguments
+/// * `header_line` - The last line of the opener (`begin`, `def foo`, ...)
+/// * `end_line` - The line of the closing `end`
+pub(crate) fn format_begin_body(
     node: &Node,
+    header_line: usize,
+    end_line: usize,
     ctx: &mut FormatContext,
     registry: &RuleRegistry,
 ) -> Result<Doc> {
-    let mut docs: Vec<Doc> = Vec::with_capacity(8);
+    let clauses = collect_clauses(node);
+    let mut docs: Vec<Doc> = Vec::with_capacity(clauses.len() * 5 + 1);
 
-    // Leading comments
-    let leading = format_leading_comments(ctx, node.location.start_line);
-    if !leading.is_empty() {
-        docs.push(leading);
+    docs.push(format_clause_body(
+        find_statements(&node.children),
+        header_line,
+        ClauseEnd::new(clauses.first().copied(), end_line),
+        ctx,
+        registry,
+    )?);
+
+    for (i, clause) in clauses.iter().enumerate() {
+        docs.push(hardline());
+        docs.push(format_leading_comments(ctx, clause.location.start_line));
+
+        let mut header_line = clause.location.start_line;
+        match clause.node_type {
+            NodeType::RescueNode => {
+                docs.push(text("rescue"));
+                let (declaration, last_line) = format_rescue_declaration(clause, ctx);
+                docs.push(declaration);
+                header_line = last_line;
+            }
+            NodeType::EnsureNode => docs.push(text("ensure")),
+            _ => docs.push(text("else")),
+        }
+
+        docs.push(format_clause_body(
+            find_statements(&clause.children),
+            header_line,
+            ClauseEnd::new(clauses.get(i + 1).copied(), end_line),
+            ctx,
+            registry,
+        )?);
     }
 
-    docs.push(text("begin"));
+    Ok(concat(docs))
+}
 
-    let mut body_children: Vec<&Node> = Vec::new();
-    let mut clause_children: Vec<&Node> = Vec::new();
+/// The rescue/else/ensure clauses in source order. Prism nests each further
+/// `rescue` inside the one before it.
+fn collect_clauses(node: &Node) -> Vec<&Node> {
+    let mut clauses: Vec<&Node> = Vec::new();
     for child in &node.children {
         match child.node_type {
-            NodeType::RescueNode | NodeType::EnsureNode | NodeType::ElseNode => {
-                clause_children.push(child);
+            NodeType::RescueNode => {
+                let mut next = Some(child);
+                while let Some(rescue) = next {
+                    clauses.push(rescue);
+                    next = rescue
+                        .children
+                        .iter()
+                        .find(|c| matches!(c.node_type, NodeType::RescueNode));
+                }
             }
-            _ => body_children.push(child),
-        }
-    }
-
-    if !body_children.is_empty() {
-        let mut body_docs: Vec<Doc> = Vec::with_capacity(body_children.len() * 2 + 1);
-        body_docs.push(hardline());
-        for (i, child) in body_children.iter().enumerate() {
-            if i > 0 {
-                body_docs.push(hardline());
-            }
-            body_docs.push(format_child(child, ctx, registry)?);
-        }
-        docs.push(indent(concat(body_docs)));
-    }
-
-    for clause in &clause_children {
-        docs.push(hardline());
-        docs.push(format_begin_clause(clause, ctx, registry)?);
-    }
-
-    docs.push(hardline());
-    docs.push(text("end"));
-
-    // Trailing comment on end line
-    let trailing = format_trailing_comment(ctx, node.location.end_line);
-    if !trailing.is_empty() {
-        docs.push(trailing);
-    }
-
-    Ok(concat(docs))
-}
-
-/// Formats implicit begin (children only, no begin/end keywords)
-fn format_implicit_begin(
-    node: &Node,
-    ctx: &mut FormatContext,
-    registry: &RuleRegistry,
-) -> Result<Doc> {
-    let mut docs: Vec<Doc> = Vec::with_capacity(node.children.len() * 2);
-
-    for (i, child) in node.children.iter().enumerate() {
-        if i > 0 {
-            docs.push(hardline());
-        }
-        let child_doc = format_child(child, ctx, registry)?;
-        docs.push(child_doc);
-    }
-
-    Ok(concat(docs))
-}
-
-/// Formats rescue clause
-fn format_rescue(
-    node: &Node,
-    ctx: &mut FormatContext,
-    registry: &RuleRegistry,
-    dedent_level: usize,
-) -> Result<Doc> {
-    let mut docs: Vec<Doc> = Vec::with_capacity(8);
-
-    // For rescue within a method, dedent by 1 level
-    // But since we're in Doc IR, we handle this at the caller level
-    let _ = dedent_level;
-
-    // Emit any standalone comments that sit immediately before the rescue
-    // keyword. Without this they would be picked up as leading comments of
-    // the first statement inside the rescue body, which visually moves an
-    // annotation like `# retry on flaky errors` *into* the rescue branch.
-    let leading = format_leading_comments(ctx, node.location.start_line);
-    if !leading.is_empty() {
-        docs.push(leading);
-    }
-
-    docs.push(text("rescue"));
-
-    // Extract exception classes and variable from source
-    if let Some(source_text) = ctx.extract_source(node) {
-        // Find the rescue declaration part (first line only, unless trailing comma/backslash)
-        let mut rescue_decl = String::new();
-        let mut expect_continuation = false;
-
-        for line in source_text.lines() {
-            let trimmed = line.trim();
-
-            if rescue_decl.is_empty() {
-                // First line - remove "rescue" prefix
-                let after_rescue = trimmed.trim_start_matches("rescue").trim();
-                if !after_rescue.is_empty() {
-                    // Check if line ends with continuation marker
-                    expect_continuation =
-                        after_rescue.ends_with(',') || after_rescue.ends_with('\\');
-                    rescue_decl.push_str(after_rescue.trim_end_matches('\\').trim());
-                }
-                if !expect_continuation {
-                    break;
-                }
-            } else if expect_continuation {
-                // Continuation line after trailing comma or backslash
-                if !rescue_decl.ends_with(' ') {
-                    rescue_decl.push(' ');
-                }
-                let content = trimmed.trim_end_matches('\\').trim();
-                rescue_decl.push_str(content);
-                expect_continuation = trimmed.ends_with(',') || trimmed.ends_with('\\');
-                if !expect_continuation {
-                    break;
-                }
-            } else {
-                break;
-            }
-        }
-
-        if !rescue_decl.is_empty() {
-            docs.push(text(" "));
-            docs.push(text(rescue_decl));
-        }
-    }
-
-    // Emit rescue body (indented under the rescue keyword) and subsequent
-    // chained rescue clauses (at the same indent level as this rescue).
-    //
-    // The hardline lives INSIDE the `indent(...)` wrap so that the body's
-    // first statement lands at `caller_indent + indent_width`, matching the
-    // indentation applied by hardlines later inside `format_statements`.
-    let mut body_stmts: Option<&Node> = None;
-    let mut subsequent: Option<&Node> = None;
-    for child in &node.children {
-        match &child.node_type {
-            NodeType::StatementsNode => body_stmts = Some(child),
-            NodeType::RescueNode => subsequent = Some(child),
+            NodeType::ElseNode | NodeType::EnsureNode => clauses.push(child),
             _ => {}
         }
     }
-
-    if let Some(stmts) = body_stmts {
-        let body_doc = format_statements(stmts, ctx, registry)?;
-        docs.push(indent(concat(vec![hardline(), body_doc])));
-    }
-
-    if let Some(sub) = subsequent {
-        docs.push(hardline());
-        docs.push(format_rescue(sub, ctx, registry, dedent_level)?);
-    }
-
-    Ok(concat(docs))
+    clauses
 }
 
-/// Formats ensure clause
-fn format_ensure(
-    node: &Node,
-    ctx: &mut FormatContext,
-    registry: &RuleRegistry,
-    dedent_level: usize,
-) -> Result<Doc> {
-    let mut docs: Vec<Doc> = Vec::with_capacity(6);
-    let _ = dedent_level;
+/// Formats the exception list and variable of a rescue clause, with a leading
+/// space. Also returns the last source line they occupy.
+fn format_rescue_declaration(node: &Node, ctx: &mut FormatContext) -> (Doc, usize) {
+    let start_line = node.location.start_line;
+    let Some(last) = node
+        .children
+        .iter()
+        .take_while(|c| !matches!(c.node_type, NodeType::StatementsNode | NodeType::RescueNode))
+        .last()
+    else {
+        return (Doc::Empty, start_line);
+    };
 
-    // Leading comments
-    let leading = format_leading_comments(ctx, node.location.start_line);
-    if !leading.is_empty() {
-        docs.push(leading);
-    }
+    let end_line = last.location.end_line;
+    let keyword_end = node.location.start_offset + "rescue".len();
+    let Some(source_text) = ctx.source().get(keyword_end..last.location.end_offset) else {
+        return (Doc::Empty, start_line);
+    };
+    let source_text = source_text.trim();
 
-    docs.push(text("ensure"));
+    let has_comments = ctx.has_comments_in_range(start_line, end_line);
+    let declaration = match join_continuation_lines(source_text) {
+        Some(joined) if !has_comments => joined,
+        _ => source_text.to_string(),
+    };
+    mark_comments_in_range_emitted(ctx, start_line, end_line);
 
-    // Emit ensure body. The hardline lives INSIDE the `indent(...)` wrap so
-    // that every body statement — including the first one — lands at
-    // `caller_indent + indent_width`.
-    for child in &node.children {
-        match &child.node_type {
-            NodeType::StatementsNode => {
-                let body_doc = format_statements(child, ctx, registry)?;
-                docs.push(indent(concat(vec![hardline(), body_doc])));
-            }
-            _ => {
-                let child_doc = format_child(child, ctx, registry)?;
-                docs.push(indent(concat(vec![hardline(), child_doc])));
-            }
+    (text(format!(" {declaration}")), end_line)
+}
+
+/// Joins lines that end in `,` or `\\` into one. `None` if any other line
+/// break is involved, whose removal might change the meaning.
+fn join_continuation_lines(source_text: &str) -> Option<String> {
+    let mut joined = String::with_capacity(source_text.len());
+    let mut lines = source_text.lines().map(str::trim).peekable();
+    while let Some(line) = lines.next() {
+        if lines.peek().is_none() {
+            joined.push_str(line);
+        } else if let Some(line) = line.strip_suffix('\\') {
+            joined.push_str(line.trim_end());
+            joined.push(' ');
+        } else if line.ends_with(',') {
+            joined.push_str(line);
+            joined.push(' ');
+        } else {
+            return None;
         }
     }
-
-    Ok(concat(docs))
+    Some(joined)
 }
 
 #[cfg(test)]
@@ -378,7 +187,7 @@ mod tests {
             node_type: NodeType::BeginNode,
             location: Location::new(1, 0, 5, 3, start_offset, end_offset),
             children,
-            metadata: HashMap::new(),
+            metadata: HashMap::from([("has_begin_keyword".to_string(), "true".to_string())]),
             comments: Vec::new(),
             formatting: FormattingInfo::default(),
         }

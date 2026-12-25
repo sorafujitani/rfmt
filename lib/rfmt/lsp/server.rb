@@ -142,7 +142,7 @@ module Rfmt
         path = URI.file_uri_to_path(uri)
         return nil unless path && File.file?(path)
 
-        File.read(path)
+        File.read(path, encoding: Encoding::UTF_8)
       end
 
       def respond(id, result)

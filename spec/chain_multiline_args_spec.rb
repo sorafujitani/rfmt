@@ -31,12 +31,12 @@ RSpec.describe Rfmt, 'Chain reformatting with multi-line arguments' do
     formatted = idempotent(source)
 
     # After chain reformat, `.select(`, the `)`, and each chain method should
-    # all sit at the same column (base_indent + indent_width = 8), and the
-    # args inside `.select(...)` should be exactly one indent deeper (10).
-    expect(formatted).to include("        .select(\n          'users.*, '")
-    expect(formatted).to match(/^        \)\n {8}\.having/m)
-    expect(formatted).to include("        .having('received_likes_count > 0')")
-    expect(formatted).to include('        .limit(5)')
+    # all sit at the first call operator column (19), and the args inside
+    # `.select(...)` stay exactly one indent deeper (21).
+    expect(formatted).to include("                   .select(\n                     'users.*, '")
+    expect(formatted).to match(/^ {19}\)\n {19}\.having/m)
+    expect(formatted).to include("                   .having('received_likes_count > 0')")
+    expect(formatted).to include('                   .limit(5)')
   end
 
   it 'does not shift non-chain lines when no chain reformat happens' do

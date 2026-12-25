@@ -7,13 +7,13 @@
 //! - Multiline method chain assignments: `x = foo.bar.baz`
 
 use crate::ast::{Node, NodeType};
-use crate::doc::{concat, hardline, indent, text, Doc};
+use crate::doc::{align_current, concat, hardline, indent, text, Doc};
 use crate::error::Result;
 use crate::format::context::FormatContext;
 use crate::format::registry::RuleRegistry;
 use crate::format::rule::{
     chain_doc_or_verbatim, format_child, format_leading_comments, format_trailing_comment,
-    mark_comments_in_range_emitted, FormatRule,
+    format_verbatim, format_verbatim_statement, FormatRule,
 };
 
 /// Rule for formatting local variable write expressions.
@@ -38,45 +38,27 @@ impl FormatRule for InstanceVariableWriteRule {
 ///
 /// Handles three cases:
 /// 1. Block value (if/unless/case/begin/while/until/for): formats on new line with indent
-/// 2. Multiline method chain: reformats with indented chain style
+/// 2. Multiline method chain: aligns continuations with the first call operator
 /// 3. Simple value: inline assignment
 fn format_variable_write(
     node: &Node,
     ctx: &mut FormatContext,
     registry: &RuleRegistry,
 ) -> Result<Doc> {
-    let mut docs: Vec<Doc> = Vec::with_capacity(5);
-
     let start_line = node.location.start_line;
     let end_line = node.location.end_line;
 
-    // 1. Leading comments
-    let leading = format_leading_comments(ctx, start_line);
-    if !leading.is_empty() {
-        docs.push(leading);
-    }
-
-    // 2. Get variable name from metadata
-    let name = node.metadata.get("name").map(|s| s.as_str()).unwrap_or("_");
-
-    // 3. Get value node (first child)
+    // Comments between `=` and a value on a later line have no place in the
+    // layouts below.
     let value = match node.children.first() {
-        Some(v) => v,
-        None => {
-            // No value: fallback to source extraction
-            if let Some(source_text) = ctx.extract_source(node) {
-                docs.push(text(source_text.to_string()));
-                mark_comments_in_range_emitted(ctx, start_line, end_line);
-            }
-            let trailing = format_trailing_comment(ctx, end_line);
-            if !trailing.is_empty() {
-                docs.push(trailing);
-            }
-            return Ok(concat(docs));
-        }
+        Some(value) if !ctx.has_comments_in_range(start_line, value.location.start_line) => value,
+        _ => return Ok(format_verbatim_statement(node, ctx)),
     };
 
-    // 4. Check if value is a block construct
+    let mut docs: Vec<Doc> = vec![format_leading_comments(ctx, start_line)];
+    let name = node.metadata.get("name").map_or("_", String::as_str);
+
+    // Check if value is a block construct
     let is_block_value = matches!(
         value.node_type,
         NodeType::IfNode
@@ -111,48 +93,19 @@ fn format_variable_write(
         ])));
     } else if inline_block_value {
         docs.push(text(format!("{} = ", name)));
-        docs.push(format_child(value, ctx, registry)?);
+        docs.push(align_current(format_child(value, ctx, registry)?));
     } else {
-        // Check for multiline method chain
-        let is_multiline_call = matches!(value.node_type, NodeType::CallNode)
-            && value.location.start_line != value.location.end_line;
-
+        // Multiline calls align their continuations with the first call
+        // operator; anything else is emitted as-is.
         docs.push(text(format!("{} = ", name)));
-
-        if is_multiline_call {
-            // Multiline call: reformat chain with indented style.
-            // Also trim a trailing newline left over from a heredoc tail
-            // (`x = foo(<<~SQL)\n…\nSQL\n`) so it doesn't compound with the
-            // surrounding hardline.
-            if let Some(source_text) = ctx.extract_source(value) {
-                docs.push(chain_doc_or_verbatim(source_text.trim_start()));
-                // The extracted text carries any interior comments verbatim
-                // (e.g. inside a `do…end` block); without marking them they
-                // get re-emitted at EOF by format_remaining_comments.
-                mark_comments_in_range_emitted(
-                    ctx,
-                    value.location.start_line,
-                    value.location.end_line,
-                );
-            }
+        docs.push(if matches!(value.node_type, NodeType::CallNode) {
+            chain_doc_or_verbatim(value, ctx)
         } else {
-            // Simple value: extract from source trimmed
-            if let Some(source_text) = ctx.extract_source(value) {
-                docs.push(text(source_text.trim().to_string()));
-                mark_comments_in_range_emitted(
-                    ctx,
-                    value.location.start_line,
-                    value.location.end_line,
-                );
-            }
-        }
+            format_verbatim(value, ctx)
+        });
     }
 
-    // 5. Trailing comment
-    let trailing = format_trailing_comment(ctx, end_line);
-    if !trailing.is_empty() {
-        docs.push(trailing);
-    }
+    docs.push(format_trailing_comment(ctx, end_line));
 
     Ok(concat(docs))
 }
@@ -313,7 +266,7 @@ mod tests {
         let mut printer = Printer::new(&config);
         let result = printer.print(&doc);
 
-        // Should reformat chain with indented style
+        // Should preserve the chain while applying its alignment policy
         assert!(result.contains("x = foo"));
         assert!(result.contains(".bar"));
         assert!(result.contains(".baz"));

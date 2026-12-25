@@ -344,8 +344,8 @@ RSpec.describe Rfmt do
     end
   end
 
-  describe 'method chain indented style' do
-    it 'reformats aligned method chain to indented style' do
+  describe 'method chain aligned style' do
+    it 'normalizes a method chain to the first call operator' do
       source = <<~RUBY
         @current_user.article_likes.includes(:article)
                                    .order(created_at: :desc)
@@ -353,13 +353,13 @@ RSpec.describe Rfmt do
       RUBY
       expected = <<~RUBY
         @current_user.article_likes.includes(:article)
-          .order(created_at: :desc)
-          .page(params[:page])
+                     .order(created_at: :desc)
+                     .page(params[:page])
       RUBY
       expect(Rfmt.format(source)).to eq(expected)
     end
 
-    it 'reformats safe navigation chain (&.) to indented style' do
+    it 'aligns a safe navigation chain (&.) with the first operator' do
       source = <<~RUBY
         user&.profile
              &.avatar
@@ -367,8 +367,8 @@ RSpec.describe Rfmt do
       RUBY
       expected = <<~RUBY
         user&.profile
-          &.avatar
-          &.url
+            &.avatar
+            &.url
       RUBY
       expect(Rfmt.format(source)).to eq(expected)
     end
@@ -386,8 +386,8 @@ RSpec.describe Rfmt do
       RUBY
       expected = <<~RUBY
         @article_likes = @current_user.article_likes.includes(:article)
-          .order(created_at: :desc)
-          .page(params[:page]).per(params[:per_page])
+                                      .order(created_at: :desc)
+                                      .page(params[:page]).per(params[:per_page])
       RUBY
       expect(Rfmt.format(source)).to eq(expected)
     end
@@ -399,7 +399,7 @@ RSpec.describe Rfmt do
       RUBY
       expected = <<~RUBY
         items.select { |x| x.valid? }
-          .map { |x| x.name }
+             .map { |x| x.name }
       RUBY
       expect(Rfmt.format(source)).to eq(expected)
     end

@@ -6,9 +6,10 @@
 //! - Comment tracking and emission
 //! - Group ID generation for Doc IR
 
-use crate::ast::{Comment, Node};
+use crate::ast::{Comment, CommentType, Node};
 use crate::config::Config;
-use std::collections::{BTreeMap, HashSet};
+use crate::parser::LITERAL_LINES_KEY;
+use std::collections::BTreeMap;
 
 /// Formatting context that manages state during AST traversal.
 ///
@@ -30,12 +31,14 @@ pub struct FormatContext<'a> {
     /// All comments collected from the AST
     all_comments: Vec<Comment>,
 
-    /// Indices of comments that have been emitted
-    emitted_comment_indices: HashSet<usize>,
+    /// Unemitted comment indices by start line. Emitting a comment removes it,
+    /// so range lookups never rescan the comments above the current node;
+    /// keeping them made formatting quadratic in the number of comments.
+    pending_comments: BTreeMap<usize, Vec<usize>>,
 
-    /// Index of comment indices by start line for O(log n) lookup
-    /// Key: start_line, Value: Vec of comment indices that start on that line
-    comments_by_line: BTreeMap<usize, Vec<usize>>,
+    /// Disjoint, ascending, inclusive 1-based ranges of the lines that start
+    /// inside a string-like literal
+    literal_lines: Vec<(usize, usize)>,
 
     /// Counter for generating unique group IDs
     next_group_id: u32,
@@ -49,8 +52,8 @@ impl<'a> FormatContext<'a> {
             source,
             source_lines: source.lines().collect(),
             all_comments: Vec::new(),
-            emitted_comment_indices: HashSet::new(),
-            comments_by_line: BTreeMap::new(),
+            pending_comments: BTreeMap::new(),
+            literal_lines: Vec::new(),
             next_group_id: 0,
         }
     }
@@ -75,8 +78,12 @@ impl<'a> FormatContext<'a> {
     /// Collects all comments from the AST recursively.
     pub fn collect_comments(&mut self, root: &Node) {
         self.all_comments.clear();
-        self.emitted_comment_indices.clear();
-        self.comments_by_line.clear();
+        self.pending_comments.clear();
+        self.literal_lines = root
+            .metadata
+            .get(LITERAL_LINES_KEY)
+            .map(|encoded| decode_line_ranges(encoded))
+            .unwrap_or_default();
 
         // Use iterative approach with stack to avoid deep recursion
         let mut stack = vec![root];
@@ -96,104 +103,43 @@ impl<'a> FormatContext<'a> {
     /// Builds the comment index by start line for O(log n) range lookups.
     fn build_comment_index(&mut self) {
         for (idx, comment) in self.all_comments.iter().enumerate() {
-            self.comments_by_line
+            self.pending_comments
                 .entry(comment.location.start_line)
                 .or_default()
                 .push(idx);
         }
     }
 
-    /// Gets comments that appear before a given line (not emitted yet).
-    ///
-    /// Returns comments where the entire comment ends before the given line.
-    pub fn get_comments_before(&self, line: usize) -> Vec<&Comment> {
-        self.comments_by_line
-            .range(..line)
-            .flat_map(|(_, indices)| indices.iter())
-            .filter(|&&idx| {
-                !self.emitted_comment_indices.contains(&idx)
-                    && self.all_comments[idx].location.end_line < line
-            })
-            .map(|&idx| &self.all_comments[idx])
-            .collect()
-    }
-
-    /// Gets trailing comments on a specific line (not emitted yet).
-    ///
-    /// Trailing comments are comments on the same line as code.
-    pub fn get_trailing_comments(&self, line: usize) -> Vec<&Comment> {
-        self.comments_by_line
-            .get(&line)
-            .map(|indices| {
-                indices
-                    .iter()
-                    .filter(|&&idx| !self.emitted_comment_indices.contains(&idx))
-                    .map(|&idx| &self.all_comments[idx])
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
-    /// Gets comments within a given line range [start_line, end_line).
-    ///
-    /// Only returns comments that haven't been emitted yet.
-    pub fn get_comments_in_range(&self, start_line: usize, end_line: usize) -> Vec<&Comment> {
-        if start_line >= end_line {
-            return Vec::new();
-        }
-
-        self.comments_by_line
-            .range(start_line..end_line)
-            .flat_map(|(_, indices)| indices.iter())
-            .filter(|&&idx| {
-                !self.emitted_comment_indices.contains(&idx)
-                    && self.all_comments[idx].location.end_line < end_line
-            })
-            .map(|&idx| &self.all_comments[idx])
-            .collect()
-    }
-
-    /// Checks if there are any unemitted comments in the given line range.
-    pub fn has_comments_in_range(&self, start_line: usize, end_line: usize) -> bool {
-        if start_line >= end_line {
-            return false;
-        }
-
-        self.comments_by_line
-            .range(start_line..end_line)
-            .flat_map(|(_, indices)| indices.iter())
-            .any(|&idx| {
-                !self.emitted_comment_indices.contains(&idx)
-                    && self.all_comments[idx].location.end_line < end_line
-            })
-    }
-
-    /// Marks a comment as emitted by finding it in the collection.
-    ///
-    /// Uses the line index for O(log n) lookup instead of linear search.
-    pub fn mark_comment_emitted(&mut self, comment: &Comment) {
-        if let Some(indices) = self.comments_by_line.get(&comment.location.start_line) {
-            for &idx in indices {
-                let c = &self.all_comments[idx];
-                if c.location == comment.location && c.text == comment.text {
-                    self.emitted_comment_indices.insert(idx);
-                    return;
+    /// Marks comments as emitted by their indices.
+    pub fn mark_comments_emitted(&mut self, indices: impl IntoIterator<Item = usize>) {
+        for idx in indices {
+            let Some(comment) = self.all_comments.get(idx) else {
+                continue;
+            };
+            let line = comment.location.start_line;
+            if let Some(pending) = self.pending_comments.get_mut(&line) {
+                pending.retain(|&pending_idx| pending_idx != idx);
+                if pending.is_empty() {
+                    self.pending_comments.remove(&line);
                 }
             }
         }
     }
 
-    /// Marks a comment at the given index as emitted.
-    #[inline]
-    pub fn mark_comment_emitted_by_index(&mut self, idx: usize) {
-        self.emitted_comment_indices.insert(idx);
+    /// True when the 1-based `line` starts inside a string-like literal, i.e.
+    /// its leading whitespace is part of the program's data.
+    pub fn is_literal_line(&self, line: usize) -> bool {
+        let candidates = self
+            .literal_lines
+            .partition_point(|&(start, _)| start <= line);
+        candidates > 0 && line <= self.literal_lines[candidates - 1].1
     }
 
-    /// Marks multiple comments as emitted by their indices.
-    ///
-    /// More efficient than calling mark_comment_emitted_by_index repeatedly.
-    pub fn mark_comments_emitted(&mut self, indices: impl IntoIterator<Item = usize>) {
-        self.emitted_comment_indices.extend(indices);
+    /// True when the 1-based `line` holds only whitespace.
+    pub fn is_blank_line(&self, line: usize) -> bool {
+        line.checked_sub(1)
+            .and_then(|index| self.source_lines.get(index))
+            .is_some_and(|text| text.trim().is_empty())
     }
 
     /// Extracts source text for a node.
@@ -202,96 +148,60 @@ impl<'a> FormatContext<'a> {
             .get(node.location.start_offset..node.location.end_offset)
     }
 
-    /// Extracts source text for a range of offsets.
-    pub fn extract_source_range(&self, start: usize, end: usize) -> Option<&str> {
-        self.source.get(start..end)
-    }
-
     /// Checks if a comment is standalone (on its own line).
-    ///
-    /// A standalone comment has only whitespace before it on the same line.
     pub fn is_standalone_comment(&self, comment: &Comment) -> bool {
-        let comment_line = comment.location.start_line;
-
-        if comment_line == 0 || comment_line > self.source_lines.len() {
-            return false;
+        // `=begin` is only recognized at the start of a line.
+        if matches!(comment.comment_type, CommentType::Block) {
+            return true;
         }
-
-        let line = self.source_lines[comment_line - 1]; // Convert to 0-indexed
-
-        if let Some(hash_pos) = line.find('#') {
-            let before_comment = &line[..hash_pos];
-            let is_only_whitespace = before_comment.bytes().all(|b| b == b' ' || b == b'\t');
-
-            let line_comment_text = &line[hash_pos..];
-            let is_same_comment = line_comment_text.trim_end() == comment.text.trim_end();
-
-            return is_only_whitespace && is_same_comment;
-        }
-
-        false
+        comment
+            .location
+            .start_line
+            .checked_sub(1)
+            .and_then(|index| self.source_lines.get(index))
+            .and_then(|line| line.get(..comment.location.start_column))
+            .is_some_and(|before| before.bytes().all(|b| b == b' ' || b == b'\t'))
     }
 
-    /// Gets all remaining unemitted comments.
-    ///
-    /// Used for emitting comments at the end of the file.
-    pub fn get_remaining_comments(&self) -> Vec<&Comment> {
-        self.all_comments
-            .iter()
-            .enumerate()
-            .filter(|(idx, _)| !self.emitted_comment_indices.contains(idx))
-            .map(|(_, comment)| comment)
-            .collect()
-    }
-
-    /// Gets comment indices before a given line (not emitted yet).
-    ///
-    /// Returns indices that can be used with `get_comment` and `mark_comment_emitted_by_index`.
-    /// This avoids allocating comment data when only indices are needed.
+    /// Gets unemitted comments that end before the given line, by index.
     pub fn get_comment_indices_before(&self, line: usize) -> impl Iterator<Item = usize> + '_ {
-        self.comments_by_line
-            .range(..line)
-            .flat_map(|(_, indices)| indices.iter().copied())
-            .filter(move |&idx| {
-                !self.emitted_comment_indices.contains(&idx)
-                    && self.all_comments[idx].location.end_line < line
-            })
+        self.get_comment_indices_in_range(0, line)
     }
 
-    /// Gets trailing comment indices on a specific line (not emitted yet).
+    /// Gets unemitted comments starting on a specific line, by index.
     pub fn get_trailing_comment_indices(&self, line: usize) -> impl Iterator<Item = usize> + '_ {
-        self.comments_by_line
+        self.pending_comments
             .get(&line)
             .into_iter()
-            .flat_map(|indices| indices.iter().copied())
-            .filter(move |&idx| !self.emitted_comment_indices.contains(&idx))
+            .flatten()
+            .copied()
     }
 
-    /// Gets comment indices within a given line range [start_line, end_line).
+    /// Gets unemitted comments within the line range [start_line, end_line).
     ///
-    /// Returns an empty iterator if start_line >= end_line.
-    /// This is consistent with `get_comments_in_range` and `has_comments_in_range`.
+    /// Empty when start_line >= end_line.
     pub fn get_comment_indices_in_range(
         &self,
         start_line: usize,
         end_line: usize,
     ) -> impl Iterator<Item = usize> + '_ {
-        // Return empty iterator for invalid range (consistent with get_comments_in_range)
-        let valid_range = start_line < end_line;
-
-        self.comments_by_line
+        // `BTreeMap::range` panics on an inverted range.
+        self.pending_comments
             .range(start_line..end_line.max(start_line))
             .flat_map(|(_, indices)| indices.iter().copied())
-            .filter(move |&idx| {
-                valid_range
-                    && !self.emitted_comment_indices.contains(&idx)
-                    && self.all_comments[idx].location.end_line < end_line
-            })
+            .filter(move |&idx| self.all_comments[idx].location.end_line < end_line)
     }
 
-    /// Gets remaining comment indices (not emitted yet).
+    /// Checks if any unemitted comment lies in the line range [start_line, end_line).
+    pub fn has_comments_in_range(&self, start_line: usize, end_line: usize) -> bool {
+        self.get_comment_indices_in_range(start_line, end_line)
+            .next()
+            .is_some()
+    }
+
+    /// Gets all unemitted comments in source order, by index.
     pub fn get_remaining_comment_indices(&self) -> impl Iterator<Item = usize> + '_ {
-        (0..self.all_comments.len()).filter(|idx| !self.emitted_comment_indices.contains(idx))
+        self.pending_comments.values().flatten().copied()
     }
 
     /// Gets a comment by index.
@@ -312,6 +222,25 @@ impl<'a> FormatContext<'a> {
 
         max_line
     }
+}
+
+/// Decodes `"2-9,4-5,12-12"` (ascending starts), merging overlaps: a literal
+/// inside `#{...}` nests in its parent's range.
+fn decode_line_ranges(encoded: &str) -> Vec<(usize, usize)> {
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for range in encoded.split(',') {
+        let Some((Ok(start), Ok(end))) = range
+            .split_once('-')
+            .map(|(start, end)| (start.parse::<usize>(), end.parse::<usize>()))
+        else {
+            continue;
+        };
+        match ranges.last_mut() {
+            Some((_, last_end)) if start <= *last_end => *last_end = end.max(*last_end),
+            _ => ranges.push((start, end)),
+        }
+    }
+    ranges
 }
 
 #[cfg(test)]
@@ -340,6 +269,27 @@ mod tests {
         }
     }
 
+    fn texts<'c>(ctx: &'c FormatContext, indices: impl Iterator<Item = usize>) -> Vec<&'c str> {
+        indices
+            .filter_map(|idx| ctx.get_comment(idx))
+            .map(|c| c.text.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn test_literal_lines_handles_nested_ranges() {
+        let config = Config::default();
+        let mut ctx = FormatContext::new(&config, "");
+        let mut node = make_node_with_comments(Vec::new());
+        node.metadata
+            .insert(LITERAL_LINES_KEY.to_string(), "2-9,4-5,12-12".to_string());
+
+        ctx.collect_comments(&node);
+
+        let literal: Vec<usize> = (1..=13).filter(|&l| ctx.is_literal_line(l)).collect();
+        assert_eq!(literal, [2, 3, 4, 5, 6, 7, 8, 9, 12]);
+    }
+
     #[test]
     fn test_collect_comments() {
         let config = Config::default();
@@ -351,9 +301,10 @@ mod tests {
 
         ctx.collect_comments(&node);
 
-        let comments = ctx.get_comments_before(10);
-        assert_eq!(comments.len(), 1);
-        assert_eq!(comments[0].text, "# comment");
+        assert_eq!(
+            texts(&ctx, ctx.get_comment_indices_before(10)),
+            ["# comment"]
+        );
     }
 
     #[test]
@@ -363,18 +314,17 @@ mod tests {
         let mut ctx = FormatContext::new(&config, source);
 
         let comment = make_comment("# comment", 1);
-        let node = make_node_with_comments(vec![comment.clone()]);
+        let node = make_node_with_comments(vec![comment]);
 
         ctx.collect_comments(&node);
 
-        // Before marking
-        assert_eq!(ctx.get_comments_before(10).len(), 1);
+        assert_eq!(ctx.get_comment_indices_before(10).count(), 1);
 
-        // Mark as emitted
-        ctx.mark_comment_emitted(&comment);
+        ctx.mark_comments_emitted([0]);
 
-        // After marking
-        assert_eq!(ctx.get_comments_before(10).len(), 0);
+        assert_eq!(ctx.get_comment_indices_before(10).count(), 0);
+        assert_eq!(ctx.get_trailing_comment_indices(1).count(), 0);
+        assert_eq!(ctx.get_remaining_comment_indices().count(), 0);
     }
 
     #[test]
@@ -390,9 +340,11 @@ mod tests {
 
         ctx.collect_comments(&node);
 
-        let comments = ctx.get_comments_in_range(3, 7);
-        assert_eq!(comments.len(), 1);
-        assert_eq!(comments[0].text, "# comment 2");
+        assert_eq!(
+            texts(&ctx, ctx.get_comment_indices_in_range(3, 7)),
+            ["# comment 2"]
+        );
+        assert_eq!(ctx.get_comment_indices_in_range(7, 3).count(), 0);
     }
 
     #[test]
@@ -411,9 +363,10 @@ mod tests {
 
         ctx.collect_comments(&node);
 
-        let trailing = ctx.get_trailing_comments(1);
-        assert_eq!(trailing.len(), 1);
-        assert_eq!(trailing[0].text, "# trailing");
+        assert_eq!(
+            texts(&ctx, ctx.get_trailing_comment_indices(1)),
+            ["# trailing"]
+        );
     }
 
     #[test]

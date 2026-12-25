@@ -328,6 +328,11 @@ pub fn align(n: usize, contents: Doc) -> Doc {
     }
 }
 
+/// Aligns subsequent lines in `contents` to the column where it starts.
+pub fn align_current(contents: Doc) -> Doc {
+    Doc::AlignCurrent(Box::new(contents))
+}
+
 /// Content to be appended at the end of the line.
 pub fn line_suffix(contents: Doc) -> Doc {
     Doc::LineSuffix(Box::new(contents))
@@ -428,6 +433,12 @@ mod tests {
         } else {
             panic!("Expected Indent");
         }
+    }
+
+    #[test]
+    fn test_align_current() {
+        let doc = align_current(text("body"));
+        assert_eq!(doc, Doc::AlignCurrent(Box::new(text("body"))));
     }
 
     #[test]

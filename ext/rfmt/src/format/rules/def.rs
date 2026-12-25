@@ -8,11 +8,11 @@
 //! - Leading and trailing comments
 
 use crate::ast::Node;
-use crate::doc::{text, Doc};
+use crate::doc::{concat, text, Doc};
 use crate::error::Result;
 use crate::format::context::FormatContext;
 use crate::format::registry::RuleRegistry;
-use crate::format::rule::FormatRule;
+use crate::format::rule::{format_verbatim_statement, FormatRule};
 
 use super::body_end::{format_body_end, BodyEndConfig};
 
@@ -21,29 +21,44 @@ pub struct DefRule;
 
 impl FormatRule for DefRule {
     fn format(&self, node: &Node, ctx: &mut FormatContext, registry: &RuleRegistry) -> Result<Doc> {
+        // Endless methods have no `end` to lay the body out against.
+        if node.metadata.contains_key("is_endless") {
+            return Ok(format_verbatim_statement(node, ctx));
+        }
+
         format_body_end(
             ctx,
             registry,
             BodyEndConfig {
-                keyword: "def",
                 node,
-                header_builder: Box::new(build_def_header),
-                skip_same_line_children: false,
+                header: build_def_header(node),
+                header_end_offset: node
+                    .metadata
+                    .get("header_end_offset")
+                    .and_then(|offset| offset.parse().ok()),
+                // Parameters aligned over several lines keep their layout.
+                keep_header: node
+                    .metadata
+                    .get("parameters_text")
+                    .is_some_and(|parameters| parameters.contains('\n')),
             },
         )
     }
 }
 
-/// Builds the header portion for a method definition.
-///
-/// Returns: `[receiver.]name[(params)]`
-fn build_def_header(node: &Node) -> Vec<Doc> {
+/// Builds the header: `def [receiver.]name[(params)]`
+fn build_def_header(node: &Node) -> Doc {
     let mut parts: Vec<Doc> = Vec::with_capacity(6);
+    parts.push(text("def "));
 
     // Get receiver if class method (def self.method_name)
     if let Some(receiver) = node.metadata.get("receiver") {
         parts.push(text(receiver));
-        parts.push(text("."));
+        parts.push(text(
+            node.metadata
+                .get("receiver_operator")
+                .map_or(".", String::as_str),
+        ));
     }
 
     // Get method name from metadata
@@ -65,7 +80,7 @@ fn build_def_header(node: &Node) -> Vec<Doc> {
         }
     }
 
-    parts
+    concat(parts)
 }
 
 #[cfg(test)]
@@ -199,7 +214,14 @@ mod tests {
             formatting: FormattingInfo::default(),
         };
 
-        let node = make_def_node("foo", None, None, vec![body_node], 1, 3);
+        let statements_node = Node {
+            node_type: NodeType::StatementsNode,
+            children: vec![body_node.clone()],
+            metadata: HashMap::new(),
+            ..body_node
+        };
+
+        let node = make_def_node("foo", None, None, vec![statements_node], 1, 3);
         ctx.collect_comments(&node);
 
         let rule = DefRule;

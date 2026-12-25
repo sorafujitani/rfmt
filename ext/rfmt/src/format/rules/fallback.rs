@@ -10,15 +10,14 @@ use crate::error::Result;
 use crate::format::context::FormatContext;
 use crate::format::registry::RuleRegistry;
 use crate::format::rule::{
-    chain_doc_or_verbatim, format_leading_comments, format_trailing_comment,
-    mark_comments_in_range_emitted, FormatRule,
+    chain_doc_or_verbatim, format_leading_comments, format_trailing_comment, FormatRule,
 };
 
 /// Fallback rule that extracts source text directly.
 ///
 /// This rule is used when no specific rule is registered for a node type.
-/// It extracts the original source text and preserves it as-is, handling
-/// leading and trailing comments.
+/// It extracts the original source text and preserves it as-is, apart from
+/// method chain alignment, handling leading and trailing comments.
 pub struct FallbackRule;
 
 impl FormatRule for FallbackRule {
@@ -28,39 +27,11 @@ impl FormatRule for FallbackRule {
         ctx: &mut FormatContext,
         _registry: &RuleRegistry,
     ) -> Result<Doc> {
-        let mut docs: Vec<Doc> = Vec::with_capacity(3);
-
-        // Add leading comments
-        let leading = format_leading_comments(ctx, node.location.start_line);
-        if !leading.is_empty() {
-            docs.push(leading);
-        }
-
-        // Extract source text with chain reformatting.
-        //
-        // Nodes such as ConstantWriteNode for `CONST = <<~HEREDOC ... HEREDOC`
-        // report an end_offset that sits past the heredoc terminator's
-        // newline. Preserving that newline verbatim combines with the
-        // surrounding `format_statements` hardline to produce a spurious
-        // blank line before the following statement or `end`. Strip at
-        // most one trailing newline (not all trailing whitespace, which
-        // could swallow an intentional blank line captured by the node's
-        // extent).
-        if let Some(source_text) = ctx.extract_source(node) {
-            docs.push(chain_doc_or_verbatim(source_text));
-
-            // Mark any comments within this node's range as emitted
-            // (they are included in the source extraction)
-            mark_comments_in_range_emitted(ctx, node.location.start_line, node.location.end_line);
-        }
-
-        // Add trailing comment
-        let trailing = format_trailing_comment(ctx, node.location.end_line);
-        if !trailing.is_empty() {
-            docs.push(trailing);
-        }
-
-        Ok(concat(docs))
+        Ok(concat(vec![
+            format_leading_comments(ctx, node.location.start_line),
+            chain_doc_or_verbatim(node, ctx),
+            format_trailing_comment(ctx, node.location.end_line),
+        ]))
     }
 }
 

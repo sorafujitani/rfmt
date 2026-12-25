@@ -26,10 +26,10 @@ RSpec.describe Rfmt, 'trailing comment on else' do
 
     expected = <<~RUBY
       result = if chain > 10 # inline on if
-        :big
-      else # inline on else
-        :small
-      end # inline on end
+                 :big
+               else # inline on else
+                 :small
+               end # inline on end
     RUBY
 
     expect(Rfmt.format(source)).to eq(expected)

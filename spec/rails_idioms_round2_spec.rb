@@ -124,8 +124,8 @@ RSpec.describe Rfmt, 'Rails idioms — round 2' do
         end
       RUBY
       formatted = idempotent(source)
-      # The inner `.where(last_seen_at: …)` must remain indented relative
-      # to the receiver `where(active: true)` inside the lambda body.
+      # The inner `.where(last_seen_at: …)` must remain inside the lambda
+      # body instead of collapsing to the outer scope.
       expect(formatted).to include("    where(active: true)\n      .where(last_seen_at: period)")
     end
 
@@ -137,7 +137,7 @@ RSpec.describe Rfmt, 'Rails idioms — round 2' do
         end
       RUBY
       formatted = idempotent(source)
-      expect(formatted).to include("  transform(x)\n    .other")
+      expect(formatted).to include("  transform(x)\n              .other")
     end
   end
 

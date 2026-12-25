@@ -4,15 +4,16 @@
 //! - `class << self ... end`
 //! - `class << object ... end`
 
-use crate::ast::{Node, NodeType};
-use crate::doc::{concat, hardline, indent, text, Doc};
+use crate::ast::Node;
+use crate::doc::{concat, text, Doc};
 use crate::error::Result;
 use crate::format::context::FormatContext;
 use crate::format::registry::RuleRegistry;
 use crate::format::rule::{
-    format_child, format_comments_before_end, format_leading_comments, format_statements,
-    format_trailing_comment, FormatRule,
+    format_leading_comments, format_verbatim, format_verbatim_statement, FormatRule,
 };
+
+use super::body_end::format_body_and_end;
 
 /// Rule for formatting singleton class definitions.
 ///
@@ -21,95 +22,24 @@ pub struct SingletonClassRule;
 
 impl FormatRule for SingletonClassRule {
     fn format(&self, node: &Node, ctx: &mut FormatContext, registry: &RuleRegistry) -> Result<Doc> {
-        let mut docs: Vec<Doc> = Vec::with_capacity(8);
+        // children: [expression, body?]
+        let Some(expression) = node.children.first() else {
+            return Ok(format_verbatim_statement(node, ctx));
+        };
 
-        let start_line = node.location.start_line;
-        let end_line = node.location.end_line;
-
-        // 1. Leading comments before definition
-        let leading = format_leading_comments(ctx, start_line);
-        if !leading.is_empty() {
-            docs.push(leading);
-        }
-
-        // 2. Build header: "class << "
-        docs.push(text("class << "));
-
-        // 3. First child is the expression (self or an object)
-        if let Some(expression) = node.children.first() {
-            if let Some(expr_text) = ctx.extract_source(expression) {
-                docs.push(text(expr_text.to_string()));
-            }
-        }
-
-        // 4. Trailing comment on definition line
-        let trailing = format_trailing_comment(ctx, start_line);
-        if !trailing.is_empty() {
-            docs.push(trailing);
-        }
-
-        // 5. Body (children), skipping the first child (expression)
-        let mut body_docs: Vec<Doc> = Vec::new();
-        let mut has_body_content = false;
-
-        for (i, child) in node.children.iter().enumerate() {
-            // Skip the first child (expression: self or object)
-            if i == 0 {
-                continue;
-            }
-
-            if matches!(child.node_type, NodeType::StatementsNode) {
-                has_body_content = true;
-                body_docs.push(hardline());
-                body_docs.push(format_statements(child, ctx, registry)?);
-            } else if !is_structural_node_for_singleton(child) {
-                has_body_content = true;
-                body_docs.push(hardline());
-                body_docs.push(format_child(child, ctx, registry)?);
-            }
-        }
-
-        if has_body_content {
-            docs.push(indent(concat(body_docs)));
-        }
-
-        // 6. Comments before end
-        let comments_before_end = format_comments_before_end(ctx, start_line, end_line);
-        if !comments_before_end.is_empty() {
-            docs.push(indent(comments_before_end));
-        }
-
-        // 7. Add newline before end
-        docs.push(hardline());
-
-        // 8. End keyword
-        docs.push(text("end"));
-
-        // 9. Trailing comment on end line
-        let end_trailing = format_trailing_comment(ctx, end_line);
-        if !end_trailing.is_empty() {
-            docs.push(end_trailing);
-        }
-
-        Ok(concat(docs))
+        Ok(concat(vec![
+            format_leading_comments(ctx, node.location.start_line),
+            text("class << "),
+            format_verbatim(expression, ctx),
+            format_body_and_end(node, expression.location.end_line, ctx, registry)?,
+        ]))
     }
-}
-
-/// Check if a node is structural (should be skipped in body).
-fn is_structural_node_for_singleton(node: &Node) -> bool {
-    matches!(
-        node.node_type,
-        NodeType::ConstantReadNode
-            | NodeType::ConstantWriteNode
-            | NodeType::ConstantPathNode
-            | NodeType::SelfNode
-    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ast::{FormattingInfo, Location};
+    use crate::ast::{FormattingInfo, Location, NodeType};
     use crate::config::Config;
     use crate::doc::Printer;
     use std::collections::HashMap;

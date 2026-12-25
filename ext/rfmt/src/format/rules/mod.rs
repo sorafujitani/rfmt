@@ -17,9 +17,9 @@ mod singleton_class;
 mod statements;
 mod variable_write;
 
-pub use begin::{BeginRule, EnsureRule, RescueRule};
-pub use call::{BlockRule, CallRule, LambdaRule};
-pub use case::{CaseMatchRule, CaseRule, InRule, WhenRule};
+pub use begin::BeginRule;
+pub use call::{CallRule, LambdaRule};
+pub use case::CaseRule;
 pub use class::ClassRule;
 pub use def::DefRule;
 pub use fallback::FallbackRule;

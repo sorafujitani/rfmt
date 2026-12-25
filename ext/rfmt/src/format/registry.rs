@@ -10,10 +10,9 @@ use std::sync::OnceLock;
 
 use super::rule::{BoxedRule, FormatRule};
 use super::rules::{
-    BeginRule, BlockRule, CallRule, CaseMatchRule, CaseRule, ClassRule, DefRule, EnsureRule,
-    FallbackRule, ForRule, IfRule, InRule, InstanceVariableWriteRule, LambdaRule,
-    LocalVariableWriteRule, ModuleRule, RescueRule, SingletonClassRule, StatementsRule, UnlessRule,
-    UntilRule, WhenRule, WhileRule,
+    BeginRule, CallRule, CaseRule, ClassRule, DefRule, FallbackRule, ForRule, IfRule,
+    InstanceVariableWriteRule, LambdaRule, LocalVariableWriteRule, ModuleRule, SingletonClassRule,
+    StatementsRule, UnlessRule, UntilRule, WhileRule,
 };
 
 /// Key type for the registry, derived from NodeType.
@@ -122,14 +121,9 @@ impl RuleRegistry {
             .add(NodeType::IfNode, IfRule)
             .add(NodeType::UnlessNode, UnlessRule)
             .add(NodeType::CaseNode, CaseRule)
-            .add(NodeType::WhenNode, WhenRule)
-            .add(NodeType::CaseMatchNode, CaseMatchRule)
-            .add(NodeType::InNode, InRule)
+            .add(NodeType::CaseMatchNode, CaseRule)
             .add(NodeType::BeginNode, BeginRule)
-            .add(NodeType::RescueNode, RescueRule)
-            .add(NodeType::EnsureNode, EnsureRule)
             .add(NodeType::CallNode, CallRule)
-            .add(NodeType::BlockNode, BlockRule)
             .add(NodeType::LambdaNode, LambdaRule)
             .add(NodeType::WhileNode, WhileRule)
             .add(NodeType::UntilNode, UntilRule)
