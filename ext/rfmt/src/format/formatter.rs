@@ -6,14 +6,15 @@
 //! 3. Apply rules to generate Doc IR
 //! 4. Print Doc IR to string using Printer
 
-use crate::ast::{CommentType, Node, NodeType};
+use crate::ast::{Node, NodeType};
 use crate::config::Config;
-use crate::doc::{concat, hardline, Doc, Printer};
+use crate::doc::{concat, Doc, Printer};
 use crate::error::Result;
 
 use super::context::FormatContext;
 use super::registry::RuleRegistry;
-use super::rule::format_remaining_comments;
+use super::rule::{format_child, format_remaining_comments, format_statements};
+use super::whitespace::strip_trailing_whitespace;
 
 /// Main formatter that coordinates the formatting process.
 ///
@@ -55,18 +56,14 @@ impl Formatter {
         let doc = self.format_node(ast, &mut ctx)?;
 
         // 4. Handle remaining comments
-        let last_code_line = FormatContext::find_last_code_line(ast);
+        let last_code_line =
+            (!ast.children.is_empty()).then(|| FormatContext::find_last_code_line(ast));
         let remaining = format_remaining_comments(&mut ctx, last_code_line);
-
-        let final_doc = if remaining.is_empty() {
-            doc
-        } else {
-            concat(vec![doc, remaining])
-        };
 
         // 5. Print to string
         let mut printer = Printer::new(&self.config);
-        let mut result = printer.print(&final_doc);
+        let printed = printer.print(&concat(vec![doc, remaining]));
+        let mut result = strip_trailing_whitespace(printed);
 
         // 6. Re-append the `__END__` data section, which the AST excludes.
         // Appended after printing (and its trailing-whitespace strip) so the
@@ -90,86 +87,9 @@ impl Formatter {
     /// Formats a single node.
     pub fn format_node(&self, node: &Node, ctx: &mut FormatContext) -> Result<Doc> {
         match &node.node_type {
-            NodeType::ProgramNode => self.format_program(node, ctx),
-            NodeType::StatementsNode => self.format_statements(node, ctx),
-            _ => {
-                // Use the rule registry for specific node types
-                let rule = self.registry.get_rule(&node.node_type);
-                rule.format(node, ctx, self.registry)
-            }
+            NodeType::ProgramNode => format_statements(node, ctx, self.registry),
+            _ => format_child(node, ctx, self.registry),
         }
-    }
-
-    /// Returns a reference to the registry for recursive formatting.
-    pub fn registry(&self) -> &RuleRegistry {
-        self.registry
-    }
-
-    /// Formats the program node (root).
-    fn format_program(&self, node: &Node, ctx: &mut FormatContext) -> Result<Doc> {
-        self.format_children_with_spacing(&node.children, ctx)
-    }
-
-    /// Formats a statements node (body of class/module/def).
-    fn format_statements(&self, node: &Node, ctx: &mut FormatContext) -> Result<Doc> {
-        self.format_children_with_spacing(&node.children, ctx)
-    }
-
-    /// Format a sequence of child nodes with appropriate line breaks.
-    fn format_children_with_spacing(
-        &self,
-        children: &[Node],
-        ctx: &mut FormatContext,
-    ) -> Result<Doc> {
-        if children.is_empty() {
-            return Ok(Doc::Empty);
-        }
-
-        let mut docs: Vec<Doc> = Vec::with_capacity(children.len() * 2);
-
-        for (i, child) in children.iter().enumerate() {
-            let child_doc = self.format_node(child, ctx)?;
-            docs.push(child_doc);
-
-            // Add newlines between statements. Mirrors the logic in
-            // `format_statements` so top-level programs and node bodies
-            // agree on how comments participate in blank-line preservation:
-            //  1) subtract comment-occupied lines from the blank-line count
-            //     so a standalone comment in the gap doesn't inflate it;
-            //  2) deduct one more when the gap contains a `=begin/=end`
-            //     block comment, because that comment's `literalline`
-            //     emission already supplies one of the line breaks.
-            if let Some(next_child) = children.get(i + 1) {
-                let current_end_line = child.location.end_line;
-                let next_start_line = next_child.location.start_line;
-                let line_diff = next_start_line.saturating_sub(current_end_line);
-
-                docs.push(hardline());
-
-                if line_diff > 1 {
-                    let (comment_lines_in_gap, gap_has_block): (usize, bool) = ctx
-                        .get_comment_indices_in_range(current_end_line + 1, next_start_line)
-                        .filter_map(|idx| ctx.get_comment(idx).cloned())
-                        .fold((0usize, false), |(lines, had_block), c| {
-                            let span =
-                                c.location.end_line.saturating_sub(c.location.start_line) + 1;
-                            let is_block = matches!(c.comment_type, CommentType::Block);
-                            (lines + span, had_block || is_block)
-                        });
-                    let mut blank_lines = line_diff
-                        .saturating_sub(1)
-                        .saturating_sub(comment_lines_in_gap);
-                    if gap_has_block && blank_lines > 0 {
-                        blank_lines -= 1;
-                    }
-                    if blank_lines >= 1 {
-                        docs.push(hardline());
-                    }
-                }
-            }
-        }
-
-        Ok(concat(docs))
     }
 }
 

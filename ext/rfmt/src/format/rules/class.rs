@@ -7,7 +7,7 @@
 //! - Leading and trailing comments
 
 use crate::ast::Node;
-use crate::doc::{text, Doc};
+use crate::doc::{concat, text, Doc};
 use crate::error::Result;
 use crate::format::context::FormatContext;
 use crate::format::registry::RuleRegistry;
@@ -20,37 +20,40 @@ pub struct ClassRule;
 
 impl FormatRule for ClassRule {
     fn format(&self, node: &Node, ctx: &mut FormatContext, registry: &RuleRegistry) -> Result<Doc> {
+        // children: [constant_path, superclass?, body?]
+        let header_end_offset = node
+            .metadata
+            .get("superclass")
+            .and_then(|_| node.children.get(1))
+            .map(|superclass| superclass.location.end_offset);
+
         format_body_end(
             ctx,
             registry,
             BodyEndConfig {
-                keyword: "class",
                 node,
-                header_builder: Box::new(build_class_header),
-                skip_same_line_children: true,
+                header: build_class_header(node),
+                header_end_offset,
+                keep_header: false,
             },
         )
     }
 }
 
-/// Builds the header portion for a class definition.
-///
-/// Returns: `ClassName` or `ClassName < Superclass`
-fn build_class_header(node: &Node) -> Vec<Doc> {
-    let mut parts: Vec<Doc> = Vec::with_capacity(4);
+/// Builds the header: `class ClassName` or `class ClassName < Superclass`
+fn build_class_header(node: &Node) -> Doc {
+    let mut parts: Vec<Doc> = vec![text("class ")];
 
-    // Get class name from metadata
     if let Some(name) = node.metadata.get("name") {
         parts.push(text(name));
     }
 
-    // Get superclass from metadata if present
     if let Some(superclass) = node.metadata.get("superclass") {
         parts.push(text(" < "));
         parts.push(text(superclass));
     }
 
-    parts
+    concat(parts)
 }
 
 #[cfg(test)]
@@ -143,7 +146,14 @@ mod tests {
             formatting: FormattingInfo::default(),
         };
 
-        let node = make_class_node("Foo", None, vec![method_node], 1, 4);
+        let statements_node = Node {
+            node_type: NodeType::StatementsNode,
+            children: vec![method_node.clone()],
+            metadata: HashMap::new(),
+            ..method_node
+        };
+
+        let node = make_class_node("Foo", None, vec![statements_node], 1, 4);
         ctx.collect_comments(&node);
 
         let rule = ClassRule;

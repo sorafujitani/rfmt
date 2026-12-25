@@ -3,11 +3,10 @@
 //! This module defines the core FormatRule trait that all formatting rules implement,
 //! along with shared helper functions for common formatting patterns.
 
-use std::collections::VecDeque;
-
-use crate::ast::{CommentType, Node, NodeType};
+use crate::ast::{Node, NodeType};
 use crate::doc::{
-    align_current, concat, hardline, leading_comment, literalline, text, trailing_comment, Doc,
+    align_current, concat, hardline, indent, leading_comment, literalline, text, trailing_comment,
+    Doc,
 };
 use crate::error::Result;
 
@@ -44,39 +43,37 @@ pub fn format_child(child: &Node, ctx: &mut FormatContext, registry: &RuleRegist
 /// Boxed rule type for dynamic dispatch.
 pub type BoxedRule = Box<dyn FormatRule>;
 
-/// Lightweight comment reference using index instead of cloning.
-#[derive(Clone, Copy)]
-struct CommentRef {
-    idx: usize,
-    start_line: usize,
-    end_line: usize,
-    is_block: bool,
-}
+/// Emits comments on their own lines, keeping the blank lines between them.
+/// The last comment is followed by a line break only if `break_after_last`.
+///
+/// Returns the last source line the comments occupied, or `None` when
+/// `indices` is empty.
+fn push_comment_lines(
+    docs: &mut Vec<Doc>,
+    ctx: &mut FormatContext,
+    indices: Vec<usize>,
+    break_after_last: bool,
+) -> Option<usize> {
+    let mut last_end_line: Option<usize> = None;
 
-/// Emits a single leading comment at the configured indent context.
-///
-/// `=begin ... =end` (Prism's `EmbDocComment`) must start in column 0;
-/// nesting it under an `indent(...)` wrapper would emit `=begin` at the
-/// body indent, which is a *syntax error*. Use `literalline` to break out
-/// of the current indent so the `=begin` and `=end` markers — and every
-/// intermediate line — land at column 0. The following `hardline` then
-/// restores the normal indented flow for the code that comes after.
-///
-/// Prism's location slice for an embdoc includes the trailing newline that
-/// sits after `=end`; strip it so that our own `hardline` doesn't produce
-/// a double line break.
-fn push_leading_comment(docs: &mut Vec<Doc>, comment_text: &str, is_block: bool) {
-    if is_block {
-        let body = comment_text
-            .strip_suffix('\n')
-            .and_then(|s| s.strip_suffix('\r').or(Some(s)))
-            .unwrap_or(comment_text);
-        docs.push(literalline());
-        docs.push(text(body.to_string()));
-        docs.push(hardline());
-    } else {
-        docs.push(leading_comment(comment_text, true));
+    for (i, &idx) in indices.iter().enumerate() {
+        let Some(comment) = ctx.get_comment(idx) else {
+            continue;
+        };
+        if let Some(prev_end) = last_end_line {
+            for _ in prev_end + 1..comment.location.start_line {
+                docs.push(hardline());
+            }
+        }
+        let break_after = break_after_last || i + 1 < indices.len();
+        // An embdoc's slice includes the newline after `=end`; without the
+        // trim it would double the line break added here.
+        docs.push(leading_comment(comment.text.trim_end(), break_after));
+        last_end_line = Some(comment.location.end_line);
     }
+
+    ctx.mark_comments_emitted(indices);
+    last_end_line
 }
 
 /// Formats leading comments before a given line.
@@ -91,48 +88,11 @@ fn push_leading_comment(docs: &mut Vec<Doc>, comment_text: &str, is_block: bool)
 /// # Returns
 /// A Doc containing all leading comments with proper line breaks
 pub fn format_leading_comments(ctx: &mut FormatContext, line: usize) -> Doc {
-    // Collect lightweight refs while borrowing immutably
-    let comment_refs: Vec<CommentRef> = ctx
-        .get_comment_indices_before(line)
-        .filter_map(|idx| {
-            ctx.get_comment(idx).map(|c| CommentRef {
-                idx,
-                start_line: c.location.start_line,
-                end_line: c.location.end_line,
-                is_block: matches!(c.comment_type, CommentType::Block),
-            })
-        })
-        .collect();
-
-    if comment_refs.is_empty() {
-        return Doc::Empty;
-    }
-
-    let mut docs: Vec<Doc> = Vec::with_capacity(comment_refs.len() * 2);
-    let mut last_end_line: Option<usize> = None;
-    let mut indices_to_mark: Vec<usize> = Vec::with_capacity(comment_refs.len());
-
-    for cref in &comment_refs {
-        // Preserve blank lines between comments
-        if let Some(prev_end) = last_end_line {
-            let gap = cref.start_line.saturating_sub(prev_end);
-            for _ in 1..gap {
-                docs.push(hardline());
-            }
-        }
-
-        if let Some(comment) = ctx.get_comment(cref.idx) {
-            push_leading_comment(&mut docs, &comment.text, cref.is_block);
-        }
-        last_end_line = Some(cref.end_line);
-        indices_to_mark.push(cref.idx);
-    }
-
-    // Mark comments as emitted in batch
-    ctx.mark_comments_emitted(indices_to_mark);
+    let indices: Vec<usize> = ctx.get_comment_indices_before(line).collect();
+    let mut docs: Vec<Doc> = Vec::with_capacity(indices.len());
 
     // Add blank line after comments if there's a gap before the node
-    if let Some(last_end) = last_end_line {
+    if let Some(last_end) = push_comment_lines(&mut docs, ctx, indices, true) {
         if line > last_end + 1 {
             docs.push(hardline());
         }
@@ -161,7 +121,7 @@ pub fn format_trailing_comment(ctx: &mut FormatContext, line: usize) -> Doc {
 
     for &idx in &indices {
         if let Some(comment) = ctx.get_comment(idx) {
-            docs.push(trailing_comment(&comment.text));
+            docs.push(trailing_comment(comment.text.trim_end()));
         }
     }
 
@@ -188,37 +148,27 @@ pub fn format_comments_before_end(
     start_line: usize,
     end_line: usize,
 ) -> Doc {
-    // Collect indices for comments in range
     let indices: Vec<usize> = ctx
         .get_comment_indices_in_range(start_line + 1, end_line)
-        .collect();
-
-    if indices.is_empty() {
-        return Doc::Empty;
-    }
-
-    // Filter to only standalone comments
-    let standalone_refs: Vec<CommentRef> = indices
-        .iter()
-        .filter_map(|&idx| {
-            ctx.get_comment(idx).and_then(|c| {
-                if ctx.is_standalone_comment(c) && c.location.end_line < end_line {
-                    Some(CommentRef {
-                        idx,
-                        start_line: c.location.start_line,
-                        end_line: c.location.end_line,
-                        is_block: matches!(c.comment_type, CommentType::Block),
-                    })
-                } else {
-                    None
-                }
-            })
+        .filter(|&idx| {
+            ctx.get_comment(idx)
+                .is_some_and(|c| ctx.is_standalone_comment(c))
         })
         .collect();
+    push_body_tail_comments(ctx, indices)
+}
 
-    if standalone_refs.is_empty() {
+/// Emits standalone comments that follow a body's last statement, preceded by
+/// a line break. The caller always writes its own line break before the next
+/// keyword, so the last comment must not add one.
+fn push_body_tail_comments(ctx: &mut FormatContext, indices: Vec<usize>) -> Doc {
+    let Some(first_line) = indices
+        .first()
+        .and_then(|&idx| ctx.get_comment(idx))
+        .map(|c| c.location.start_line)
+    else {
         return Doc::Empty;
-    }
+    };
 
     let mut docs: Vec<Doc> = vec![hardline()];
     // Preserve the blank line that separated the body's last content from
@@ -230,57 +180,113 @@ pub fn format_comments_before_end(
     //     # trailing annotation
     //   end
     //
-    // collapses to `body\n# trailing annotation\nend`. Detect the case
-    // heuristically: if the source line immediately above the first
-    // standalone comment is blank, emit an extra hardline.
-    if let Some(first) = standalone_refs.first() {
-        if first.start_line > 1 && is_line_blank(ctx.source(), first.start_line - 1) {
-            docs.push(hardline());
-        }
+    // collapses to `body\n# trailing annotation\nend`.
+    if ctx.is_blank_line(first_line - 1) {
+        docs.push(hardline());
     }
-    let mut last_end_line: Option<usize> = None;
-    let mut indices_to_mark: Vec<usize> = Vec::with_capacity(standalone_refs.len());
-
-    let last_idx = standalone_refs.len().saturating_sub(1);
-    for (i, cref) in standalone_refs.iter().enumerate() {
-        // Preserve blank lines between comments
-        if let Some(prev_end) = last_end_line {
-            let gap = cref.start_line.saturating_sub(prev_end);
-            for _ in 1..gap {
-                docs.push(hardline());
-            }
-        }
-
-        if let Some(comment) = ctx.get_comment(cref.idx) {
-            // The caller always emits its own `hardline + "end"` right after
-            // us, so the last comment must *not* also emit its own trailing
-            // newline — doing so produces a spurious blank line between the
-            // comment and the `end` keyword.
-            let hard_line_after = i != last_idx;
-            if cref.is_block {
-                let body = comment
-                    .text
-                    .strip_suffix('\n')
-                    .and_then(|s| s.strip_suffix('\r').or(Some(s)))
-                    .unwrap_or(&comment.text)
-                    .to_string();
-                docs.push(literalline());
-                docs.push(text(body));
-                if hard_line_after {
-                    docs.push(hardline());
-                }
-            } else {
-                docs.push(leading_comment(&comment.text, hard_line_after));
-            }
-        }
-        last_end_line = Some(cref.end_line);
-        indices_to_mark.push(cref.idx);
-    }
-
-    // Mark comments as emitted in batch
-    ctx.mark_comments_emitted(indices_to_mark);
-
+    push_comment_lines(&mut docs, ctx, indices, false);
     concat(docs)
+}
+
+/// The StatementsNode among a construct's children. An empty body has none, so
+/// children must be told apart by type rather than by index.
+pub fn find_statements(children: &[Node]) -> Option<&Node> {
+    children
+        .iter()
+        .find(|c| matches!(c.node_type, NodeType::StatementsNode))
+}
+
+/// What follows a clause body (`if`/`else`/`when`/`rescue`/... body).
+#[derive(Debug, Clone, Copy)]
+pub enum ClauseEnd {
+    /// Another clause of the same construct, at its keyword's position.
+    Clause { line: usize, column: usize },
+    /// The construct's closing `end`.
+    End { line: usize },
+}
+
+impl ClauseEnd {
+    /// The next clause if there is one, else the `end` on `end_line`.
+    pub fn new(next_clause: Option<&Node>, end_line: usize) -> Self {
+        match next_clause {
+            Some(next) => Self::Clause {
+                line: next.location.start_line,
+                column: next.location.start_column,
+            },
+            None => Self::End { line: end_line },
+        }
+    }
+}
+
+/// Formats everything between a clause's header (`else`, `when 1`, ...) and
+/// the next keyword: the header's trailing comment, the statements, and the
+/// standalone comments after them. All but the first are indented one level.
+///
+/// A comment above the next clause may describe either clause. Its source
+/// column decides: indented deeper than the keyword, it belongs to this body;
+/// otherwise it is left for the next clause to emit as a leading comment.
+///
+/// # Arguments
+/// * `statements` - The clause's StatementsNode; `None` for an empty body
+/// * `header_line` - The last line of the clause's header
+/// * `clause_end` - What comes after the body
+pub fn format_clause_body(
+    statements: Option<&Node>,
+    header_line: usize,
+    clause_end: ClauseEnd,
+    ctx: &mut FormatContext,
+    registry: &RuleRegistry,
+) -> Result<Doc> {
+    let mut docs: Vec<Doc> = vec![format_trailing_comment(ctx, header_line)];
+
+    if let Some(statements) = statements {
+        let body = format_statements(statements, ctx, registry)?;
+        docs.push(indent(concat(vec![hardline(), body])));
+    }
+
+    let (next_line, keyword_column) = match clause_end {
+        ClauseEnd::Clause { line, column } => (line, Some(column)),
+        ClauseEnd::End { line } => (line, None),
+    };
+    let tail: Vec<usize> = ctx
+        .get_comment_indices_in_range(header_line + 1, next_line)
+        .take_while(|&idx| {
+            ctx.get_comment(idx).is_some_and(|c| {
+                ctx.is_standalone_comment(c)
+                    && keyword_column.is_none_or(|column| c.location.start_column > column)
+            })
+        })
+        .collect();
+    docs.push(indent(push_body_tail_comments(ctx, tail)));
+
+    Ok(concat(docs))
+}
+
+/// Emits a node's source text as-is, for parts of a construct that are not
+/// reformatted (conditions, patterns). The text carries its own comments, so
+/// those on lines before the last are marked as emitted; one on the last line
+/// comes after the node and is left to the caller.
+///
+/// Prism's extent of a node with a heredoc argument includes the newline after
+/// the terminator, which would double the caller's own line break: at most one
+/// trailing newline is dropped. A full `trim_end` could also eat a blank line
+/// that separates statements.
+pub fn format_verbatim(node: &Node, ctx: &mut FormatContext) -> Doc {
+    let Some(source_text) = ctx.extract_source(node) else {
+        return Doc::Empty;
+    };
+    let doc = text(strip_one_trailing_newline(source_text));
+    mark_comments_in_range_emitted(ctx, node.location.start_line, node.location.end_line);
+    doc
+}
+
+/// Emits a whole statement as-is, with its leading and trailing comments.
+pub fn format_verbatim_statement(node: &Node, ctx: &mut FormatContext) -> Doc {
+    concat(vec![
+        format_leading_comments(ctx, node.location.start_line),
+        format_verbatim(node, ctx),
+        format_trailing_comment(ctx, node.location.end_line),
+    ])
 }
 
 /// Formats remaining comments at the end of the file.
@@ -290,78 +296,30 @@ pub fn format_comments_before_end(
 ///
 /// # Arguments
 /// * `ctx` - The formatting context
-/// * `last_code_line` - The last line of code in the file
+/// * `last_code_line` - The last line of code, or `None` for a file that has
+///   only comments
 ///
 /// # Returns
 /// A Doc containing all remaining comments
-pub fn format_remaining_comments(ctx: &mut FormatContext, last_code_line: usize) -> Doc {
-    // Collect remaining comment indices and their line info
-    let comment_refs: Vec<CommentRef> = ctx
-        .get_remaining_comment_indices()
-        .filter_map(|idx| {
-            ctx.get_comment(idx).map(|c| CommentRef {
-                idx,
-                start_line: c.location.start_line,
-                end_line: c.location.end_line,
-                is_block: matches!(c.comment_type, CommentType::Block),
-            })
-        })
-        .collect();
-
-    if comment_refs.is_empty() {
+pub fn format_remaining_comments(ctx: &mut FormatContext, last_code_line: Option<usize>) -> Doc {
+    let indices: Vec<usize> = ctx.get_remaining_comment_indices().collect();
+    let Some(first_line) = indices
+        .first()
+        .and_then(|&idx| ctx.get_comment(idx))
+        .map(|c| c.location.start_line)
+    else {
         return Doc::Empty;
-    }
+    };
 
-    let mut docs: Vec<Doc> = Vec::with_capacity(comment_refs.len() * 2);
-    let mut last_end_line = last_code_line;
-    let mut is_first = true;
-    let mut indices_to_mark: Vec<usize> = Vec::with_capacity(comment_refs.len());
-
-    for cref in &comment_refs {
-        // Preserve blank lines. On the first iteration we must emit *at
-        // least one* hardline to separate the first remaining comment from
-        // the main document's last token (otherwise an orphan comment whose
-        // `start_line <= last_code_line` would concatenate onto whatever
-        // ended the output — producing e.g. `end# comment…` when a block's
-        // internal comments fall through to this tail handler). Round-tripping
-        // the already-formatted output must still be idempotent, so we
-        // cap the emission at the number of line breaks visible in the
-        // source: 1 for an adjacent comment, N for N-1 blank lines above it.
-        let gap = cref.start_line.saturating_sub(last_end_line);
-
-        if is_first {
-            let hardlines_to_emit = gap.max(1);
-            for _ in 0..hardlines_to_emit {
-                docs.push(hardline());
-            }
-        } else if gap > 0 {
-            for _ in 0..gap.max(1) {
-                docs.push(hardline());
-            }
+    let mut docs: Vec<Doc> = Vec::with_capacity(indices.len() + 1);
+    if let Some(last_code_line) = last_code_line {
+        // At least one line break: an orphan comment from inside the code
+        // must not be glued onto the output's last token (`end# comment`).
+        for _ in 0..first_line.saturating_sub(last_code_line).max(1) {
+            docs.push(hardline());
         }
-
-        if let Some(comment) = ctx.get_comment(cref.idx) {
-            if cref.is_block {
-                let body = comment
-                    .text
-                    .strip_suffix('\n')
-                    .and_then(|s| s.strip_suffix('\r').or(Some(s)))
-                    .unwrap_or(&comment.text)
-                    .to_string();
-                docs.push(literalline());
-                docs.push(text(body));
-            } else {
-                docs.push(leading_comment(&comment.text, false));
-            }
-        }
-        last_end_line = cref.end_line;
-        is_first = false;
-        indices_to_mark.push(cref.idx);
     }
-
-    // Mark comments as emitted in batch
-    ctx.mark_comments_emitted(indices_to_mark);
-
+    push_comment_lines(&mut docs, ctx, indices, false);
     concat(docs)
 }
 
@@ -407,28 +365,17 @@ pub fn format_statements(
             docs.push(hardline());
 
             if line_diff > 1 {
-                let (comment_lines_in_gap, gap_has_block): (usize, bool) = ctx
+                let comment_lines_in_gap: usize = ctx
                     .get_comment_indices_in_range(current_end_line + 1, next_start_line)
-                    .filter_map(|idx| ctx.get_comment(idx).cloned())
-                    .fold((0usize, false), |(lines, had_block), c| {
-                        let span = c.location.end_line.saturating_sub(c.location.start_line) + 1;
-                        let is_block = matches!(c.comment_type, CommentType::Block);
-                        (lines + span, had_block || is_block)
-                    });
+                    .filter_map(|idx| ctx.get_comment(idx))
+                    .map(|c| c.location.end_line.saturating_sub(c.location.start_line) + 1)
+                    .sum();
                 // `line_diff - 1` is the count of lines strictly between the
                 // two statements. Subtract comment-occupied lines to get the
                 // count of truly blank lines.
-                let mut blank_lines = line_diff
+                let blank_lines = line_diff
                     .saturating_sub(1)
                     .saturating_sub(comment_lines_in_gap);
-                // A block comment (`=begin/=end`) is emitted via
-                // `literalline + text + hardline`. The leading `literalline`
-                // already supplies one line break, so the normal
-                // blank-line hardline added here would produce one extra
-                // blank line above `=begin`. Deduct one.
-                if gap_has_block && blank_lines > 0 {
-                    blank_lines -= 1;
-                }
                 if blank_lines >= 1 {
                     docs.push(hardline());
                 }
@@ -456,7 +403,7 @@ pub fn format_statements(
 ///
 /// Returns `None` when no transformation applies; callers fall back to the
 /// verbatim source text.
-pub fn reformat_chain_doc(node: &Node, source_text: &str) -> Option<Doc> {
+pub fn reformat_chain_doc(node: &Node, source_text: &str, ctx: &FormatContext) -> Option<Doc> {
     let lines: Vec<&str> = source_text.lines().collect();
     if lines.len() <= 1 {
         return None;
@@ -477,23 +424,13 @@ pub fn reformat_chain_doc(node: &Node, source_text: &str) -> Option<Doc> {
         return None;
     }
 
-    // Cheap pre-check before the heredoc scan; a false positive from a
-    // `.`-leading heredoc body line only costs the scan below, whose masked
-    // chain_indent search then bails.
-    if !lines[1..]
-        .iter()
-        .any(|l| is_chain_continuation(l.trim_start()))
-    {
-        return None;
-    }
-
-    let heredoc_body = heredoc_body_lines(&lines);
+    let is_literal_line = |i: usize| ctx.is_literal_line(node.location.start_line + i);
 
     // The original chain indent anchors the relative offsets of multi-line
     // argument lines; without any chain continuation line there is nothing
     // to reformat.
     let chain_indent = lines.iter().enumerate().skip(1).find_map(|(i, l)| {
-        if heredoc_body[i] {
+        if is_literal_line(i) {
             return None;
         }
         let t = l.trim_start();
@@ -542,7 +479,7 @@ pub fn reformat_chain_doc(node: &Node, source_text: &str) -> Option<Doc> {
     for (i, line) in lines.iter().enumerate().skip(operator_line + 1) {
         let body = line.trim_start();
         let indent_cols = line.len() - body.len();
-        if heredoc_body[i] {
+        if is_literal_line(i) {
             aligned.push(literalline());
             aligned.push(text((*line).to_string()));
         } else if is_chain_continuation(body) {
@@ -623,111 +560,22 @@ fn first_call_operator_anchor(
 }
 
 /// `reformat_chain_doc` with the shared fallback: verbatim source text,
-/// stripped of one trailing newline.
-pub fn chain_doc_or_verbatim(node: &Node, source_text: &str) -> Doc {
-    reformat_chain_doc(node, source_text)
-        .unwrap_or_else(|| text(strip_one_trailing_newline(source_text).to_string()))
+/// stripped of one trailing newline. Comments inside are marked as emitted.
+pub fn chain_doc_or_verbatim(node: &Node, ctx: &mut FormatContext) -> Doc {
+    let chain_doc = ctx
+        .extract_source(node)
+        .and_then(|source_text| reformat_chain_doc(node, source_text, ctx));
+    match chain_doc {
+        Some(doc) => {
+            mark_comments_in_range_emitted(ctx, node.location.start_line, node.location.end_line);
+            doc
+        }
+        None => format_verbatim(node, ctx),
+    }
 }
 
 fn is_chain_continuation(trimmed: &str) -> bool {
     trimmed.starts_with('.') || trimmed.starts_with("&.")
-}
-
-struct HeredocOpener {
-    terminator: String,
-    /// `<<-` / `<<~` allow the terminator line to be indented.
-    indented_terminator: bool,
-}
-
-/// Lexically marks lines that are heredoc bodies (including terminator
-/// lines). Openers on one line stack in source order, and each body runs
-/// until its terminator. When a terminator is ambiguous (e.g. a stray `\r`)
-/// this errs toward marking more lines as body, which only makes the
-/// reformat emit them verbatim — the semantics-safe direction.
-fn heredoc_body_lines(lines: &[&str]) -> Vec<bool> {
-    let mut body = vec![false; lines.len()];
-    let mut pending: VecDeque<HeredocOpener> = VecDeque::new();
-    for (i, line) in lines.iter().enumerate() {
-        if let Some(front) = pending.front() {
-            body[i] = true;
-            let candidate = if front.indented_terminator {
-                line.trim_start()
-            } else {
-                line
-            };
-            if candidate.trim_end_matches('\r') == front.terminator {
-                pending.pop_front();
-            }
-            continue;
-        }
-        scan_heredoc_openers(line, &mut pending);
-    }
-    body
-}
-
-/// Finds `<<ID` / `<<-ID` / `<<~ID` openers (identifier optionally wrapped
-/// in `"` / `'` / `` ` ``) in a code line. Purely lexical: openers inside
-/// string literals or comments are false positives, tolerated because they
-/// only cause verbatim emission.
-fn scan_heredoc_openers(line: &str, pending: &mut VecDeque<HeredocOpener>) {
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    while i + 2 < bytes.len() {
-        if bytes[i] != b'<' || bytes[i + 1] != b'<' {
-            i += 1;
-            continue;
-        }
-        let mut j = i + 2;
-        let indented = matches!(bytes.get(j), Some(b'-') | Some(b'~'));
-        if indented {
-            j += 1;
-        }
-        let quote = match bytes.get(j) {
-            Some(&q @ (b'"' | b'\'' | b'`')) => {
-                j += 1;
-                Some(q)
-            }
-            _ => None,
-        };
-        let start = j;
-        while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
-            j += 1;
-        }
-        let valid = j > start
-            && (bytes[start].is_ascii_alphabetic() || bytes[start] == b'_')
-            && quote.is_none_or(|q| bytes.get(j) == Some(&q));
-        if !valid {
-            // Skip both `<` so `a <<< b` or `x <<= y` cannot rescan.
-            i += 2;
-            continue;
-        }
-        pending.push_back(HeredocOpener {
-            terminator: line[start..j].to_string(),
-            indented_terminator: indented,
-        });
-        i = j + usize::from(quote.is_some());
-    }
-}
-
-/// Returns true when the given 1-based `line` in `source` contains only
-/// whitespace (or is empty). Returns false for any line that has code or
-/// a comment.
-fn is_line_blank(source: &str, line: usize) -> bool {
-    let mut current = 1usize;
-    let mut line_start = 0usize;
-    for (i, b) in source.bytes().enumerate() {
-        if current == line {
-            let end = source[i..].find('\n').map_or(source.len(), |n| i + n);
-            return source[line_start..end]
-                .bytes()
-                .all(|b| b == b' ' || b == b'\t' || b == b'\r');
-        }
-        if b == b'\n' {
-            current += 1;
-            line_start = i + 1;
-        }
-    }
-    false
 }
 
 /// Removes at most one trailing `\n` (optionally preceded by a single `\r`)
@@ -764,31 +612,6 @@ pub fn mark_comments_in_range_emitted(ctx: &mut FormatContext, start_line: usize
     ctx.mark_comments_emitted(indices);
 }
 
-/// Checks if a node is a structural node (part of definition syntax, not body).
-///
-/// Structural nodes are parts of class/module/method definitions that should
-/// not be emitted as body content (e.g., constant names, parameter nodes).
-pub fn is_structural_node(node: &Node) -> bool {
-    use crate::ast::NodeType;
-
-    matches!(
-        node.node_type,
-        NodeType::ConstantReadNode
-            | NodeType::ConstantWriteNode
-            | NodeType::ConstantPathNode
-            | NodeType::RequiredParameterNode
-            | NodeType::OptionalParameterNode
-            | NodeType::RestParameterNode
-            | NodeType::KeywordParameterNode
-            | NodeType::RequiredKeywordParameterNode
-            | NodeType::OptionalKeywordParameterNode
-            | NodeType::KeywordRestParameterNode
-            | NodeType::BlockParameterNode
-            | NodeType::ForwardingParameterNode
-            | NodeType::NoKeywordsParameterNode
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -796,6 +619,7 @@ mod tests {
         Comment, CommentPosition, CommentType, FormattingInfo, Location, Node, NodeType,
     };
     use crate::config::Config;
+    use crate::parser::{NativeAdapter, RubyParser};
     use std::collections::HashMap;
 
     fn make_comment(text: &str, line: usize, start_offset: usize) -> Comment {
@@ -859,30 +683,6 @@ mod tests {
     }
 
     #[test]
-    fn test_is_structural_node() {
-        let structural_node = Node {
-            node_type: NodeType::ConstantReadNode,
-            location: Location::new(1, 0, 1, 3, 0, 3),
-            children: Vec::new(),
-            metadata: HashMap::new(),
-            comments: Vec::new(),
-            formatting: FormattingInfo::default(),
-        };
-
-        let non_structural_node = Node {
-            node_type: NodeType::CallNode,
-            location: Location::new(1, 0, 1, 10, 0, 10),
-            children: Vec::new(),
-            metadata: HashMap::new(),
-            comments: Vec::new(),
-            formatting: FormattingInfo::default(),
-        };
-
-        assert!(is_structural_node(&structural_node));
-        assert!(!is_structural_node(&non_structural_node));
-    }
-
-    #[test]
     fn test_format_child() {
         let config = Config::default();
         let source = "puts 'hello'";
@@ -910,54 +710,40 @@ mod tests {
         printer.print(&doc)
     }
 
-    fn call_chain_node(source: &str) -> Node {
-        let operator = source
-            .find("&.")
-            .or_else(|| source.find('.'))
-            .unwrap_or(source.len());
-        let receiver_end = source[..operator].trim_end().len();
-        let receiver = Node {
-            node_type: NodeType::LocalVariableReadNode,
-            location: Location::new(1, 0, 1, receiver_end, 0, receiver_end),
-            children: Vec::new(),
-            metadata: HashMap::new(),
-            comments: Vec::new(),
-            formatting: FormattingInfo::default(),
-        };
-        Node {
-            node_type: NodeType::CallNode,
-            location: Location::new(1, 0, source.lines().count(), 0, 0, source.len()),
-            children: vec![receiver],
-            metadata: HashMap::new(),
-            comments: Vec::new(),
-            formatting: FormattingInfo::default(),
-        }
+    /// Reformats the single statement in `source`, parsed for real so that
+    /// receiver ranges and literal lines match what the formatter sees.
+    fn reformat(source: &str) -> Option<String> {
+        let ast = NativeAdapter::new().parse(source).unwrap();
+        let config = Config::default();
+        let mut ctx = FormatContext::new(&config, source);
+        ctx.collect_comments(&ast);
+        reformat_chain_doc(&ast.children[0], source, &ctx).map(print)
     }
 
     #[test]
     fn test_reformat_chain_doc_single_line() {
         let input = "foo.bar.baz";
-        assert!(reformat_chain_doc(&call_chain_node(input), input).is_none());
+        assert_eq!(reformat(input), None);
     }
 
     #[test]
     fn test_reformat_chain_doc_multiline_chain() {
         let input = "foo.bar\n                  .baz\n                  .qux";
-        let doc = reformat_chain_doc(&call_chain_node(input), input).unwrap();
-        assert_eq!(print(doc), "foo.bar\n   .baz\n   .qux\n");
+        let output = reformat(input).unwrap();
+        assert_eq!(output, "foo.bar\n   .baz\n   .qux\n");
     }
 
     #[test]
     fn test_reformat_chain_doc_safe_navigation() {
         let input = "foo&.bar\n                  &.baz";
-        let doc = reformat_chain_doc(&call_chain_node(input), input).unwrap();
-        assert_eq!(print(doc), "foo&.bar\n   &.baz\n");
+        let output = reformat(input).unwrap();
+        assert_eq!(output, "foo&.bar\n   &.baz\n");
     }
 
     #[test]
     fn test_reformat_chain_doc_no_chain() {
         let input = "foo(\n  arg1,\n  arg2\n)";
-        assert!(reformat_chain_doc(&call_chain_node(input), input).is_none());
+        assert_eq!(reformat(input), None);
     }
 
     #[test]
@@ -966,8 +752,8 @@ mod tests {
         // inputs of the same chain print identically.
         let aligned = "foo.bar\n                  .baz";
         let flush = "foo.bar\n.baz";
-        let a = print(reformat_chain_doc(&call_chain_node(aligned), aligned).unwrap());
-        let b = print(reformat_chain_doc(&call_chain_node(flush), flush).unwrap());
+        let a = reformat(aligned).unwrap();
+        let b = reformat(flush).unwrap();
         assert_eq!(a, b);
         assert_eq!(a, "foo.bar\n   .baz\n");
     }
@@ -975,9 +761,9 @@ mod tests {
     #[test]
     fn test_reformat_chain_doc_argument_lines_stay_relative_to_chain() {
         let input = "u = User.all\n      .select(\n        :id,\n      )\n      .to_a";
-        let doc = reformat_chain_doc(&call_chain_node(input), input).unwrap();
+        let output = reformat(input).unwrap();
         assert_eq!(
-            print(doc),
+            output,
             "u = User.all\n        .select(\n          :id,\n        )\n        .to_a\n"
         );
     }
@@ -985,9 +771,9 @@ mod tests {
     #[test]
     fn test_reformat_chain_doc_keeps_plain_heredoc_body_verbatim() {
         let input = "result = base\n      .where(<<SQL)\n        a = 1\nSQL\n      .order(:id)";
-        let doc = reformat_chain_doc(&call_chain_node(input), input).unwrap();
+        let output = reformat(input).unwrap();
         assert_eq!(
-            print(doc),
+            output,
             "result = base\n             .where(<<SQL)\n        a = 1\nSQL\n             .order(:id)\n"
         );
     }
@@ -995,10 +781,19 @@ mod tests {
     #[test]
     fn test_reformat_chain_doc_stacked_heredoc_openers() {
         let input = "r = base\n      .merge(<<-A, <<~\"B\")\n        one\n      A\n        two\n      B\n      .to_a";
-        let doc = reformat_chain_doc(&call_chain_node(input), input).unwrap();
+        let output = reformat(input).unwrap();
         assert_eq!(
-            print(doc),
+            output,
             "r = base\n        .merge(<<-A, <<~\"B\")\n        one\n      A\n        two\n      B\n        .to_a\n"
+        );
+    }
+
+    #[test]
+    fn test_reformat_chain_doc_keeps_multiline_string_verbatim() {
+        let input = "User.where(\"a = 1\n    .b AND c = 2\")\n  .order(:id)";
+        assert_eq!(
+            reformat(input).unwrap(),
+            "User.where(\"a = 1\n    .b AND c = 2\")\n    .order(:id)\n"
         );
     }
 }

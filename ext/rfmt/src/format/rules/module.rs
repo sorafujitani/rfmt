@@ -20,31 +20,18 @@ pub struct ModuleRule;
 
 impl FormatRule for ModuleRule {
     fn format(&self, node: &Node, ctx: &mut FormatContext, registry: &RuleRegistry) -> Result<Doc> {
+        let name = node.metadata.get("name").map_or("", String::as_str);
         format_body_end(
             ctx,
             registry,
             BodyEndConfig {
-                keyword: "module",
                 node,
-                header_builder: Box::new(build_module_header),
-                skip_same_line_children: false,
+                header: text(format!("module {name}")),
+                header_end_offset: None,
+                keep_header: false,
             },
         )
     }
-}
-
-/// Builds the header portion for a module definition.
-///
-/// Returns: `ModuleName`
-fn build_module_header(node: &Node) -> Vec<Doc> {
-    let mut parts: Vec<Doc> = Vec::with_capacity(1);
-
-    // Get module name from metadata
-    if let Some(name) = node.metadata.get("name") {
-        parts.push(text(name));
-    }
-
-    parts
 }
 
 #[cfg(test)]
@@ -133,7 +120,14 @@ mod tests {
             formatting: FormattingInfo::default(),
         };
 
-        let node = make_module_node("Foo", vec![method_node], 1, 4);
+        let statements_node = Node {
+            node_type: NodeType::StatementsNode,
+            children: vec![method_node.clone()],
+            metadata: HashMap::new(),
+            ..method_node
+        };
+
+        let node = make_module_node("Foo", vec![statements_node], 1, 4);
         ctx.collect_comments(&node);
 
         let rule = ModuleRule;

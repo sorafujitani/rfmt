@@ -28,6 +28,7 @@ pub mod formatter;
 pub mod registry;
 pub mod rule;
 pub mod rules;
+mod whitespace;
 
 pub use context::FormatContext;
 pub use formatter::Formatter;

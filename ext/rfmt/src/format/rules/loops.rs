@@ -6,14 +6,14 @@
 //! - for loops: `for x in collection ... end`
 //! - Postfix forms: `expr while/until cond`
 
-use crate::ast::{Node, NodeType};
-use crate::doc::{concat, hardline, indent, text, Doc};
+use crate::ast::Node;
+use crate::doc::{concat, hardline, text, Doc};
 use crate::error::Result;
 use crate::format::context::FormatContext;
 use crate::format::registry::RuleRegistry;
 use crate::format::rule::{
-    format_leading_comments, format_statements, format_trailing_comment,
-    mark_comments_in_range_emitted, FormatRule,
+    find_statements, format_clause_body, format_leading_comments, format_trailing_comment,
+    format_verbatim, format_verbatim_statement, ClauseEnd, FormatRule,
 };
 
 /// Rule for formatting while loops.
@@ -27,19 +27,38 @@ pub struct ForRule;
 
 impl FormatRule for WhileRule {
     fn format(&self, node: &Node, ctx: &mut FormatContext, registry: &RuleRegistry) -> Result<Doc> {
-        format_while_until(node, ctx, registry, "while")
+        format_while_until(node, ctx, registry, "while ")
     }
 }
 
 impl FormatRule for UntilRule {
     fn format(&self, node: &Node, ctx: &mut FormatContext, registry: &RuleRegistry) -> Result<Doc> {
-        format_while_until(node, ctx, registry, "until")
+        format_while_until(node, ctx, registry, "until ")
     }
 }
 
 impl FormatRule for ForRule {
     fn format(&self, node: &Node, ctx: &mut FormatContext, registry: &RuleRegistry) -> Result<Doc> {
-        format_for(node, ctx, registry)
+        // children: [index, collection, statements?]
+        let [index, collection, rest @ ..] = node.children.as_slice() else {
+            return Ok(format_verbatim_statement(node, ctx));
+        };
+
+        let header = vec![
+            format_leading_comments(ctx, node.location.start_line),
+            text("for "),
+            format_verbatim(index, ctx),
+            text(" in "),
+            format_verbatim(collection, ctx),
+        ];
+        format_loop(
+            header,
+            collection.location.end_line,
+            rest,
+            node,
+            ctx,
+            registry,
+        )
     }
 }
 
@@ -48,161 +67,63 @@ fn format_while_until(
     node: &Node,
     ctx: &mut FormatContext,
     registry: &RuleRegistry,
-    keyword: &str,
+    keyword: &'static str,
 ) -> Result<Doc> {
-    // Check if this is a postfix while/until (modifier form)
-    // In postfix form: "statement while/until condition"
-    let is_postfix = if node.children.len() >= 2 {
-        let predicate = &node.children[0];
-        let body = &node.children[1];
-        body.location.start_offset < predicate.location.start_offset
-    } else {
-        false
+    // children: [predicate, statements?]
+    let Some((predicate, rest)) = node.children.split_first() else {
+        return Ok(format_verbatim_statement(node, ctx));
     };
 
+    // Modifier form: "statement while/until condition"
+    let is_postfix = rest
+        .first()
+        .is_some_and(|body| body.location.start_offset < predicate.location.start_offset);
     if is_postfix {
-        return format_postfix_while_until(node, ctx, keyword);
+        return Ok(format_verbatim_statement(node, ctx));
     }
 
-    // Normal while/until with do...end
-    format_normal_while_until(node, ctx, registry, keyword)
+    let header = vec![
+        format_leading_comments(ctx, node.location.start_line),
+        text(keyword),
+        format_verbatim(predicate, ctx),
+    ];
+    format_loop(
+        header,
+        predicate.location.end_line,
+        rest,
+        node,
+        ctx,
+        registry,
+    )
 }
 
-/// Formats postfix while/until
-fn format_postfix_while_until(node: &Node, ctx: &mut FormatContext, keyword: &str) -> Result<Doc> {
-    let mut docs: Vec<Doc> = Vec::with_capacity(6);
-
-    // Leading comments
-    let leading = format_leading_comments(ctx, node.location.start_line);
-    if !leading.is_empty() {
-        docs.push(leading);
-    }
-
-    // Extract from source for postfix form
-    if let Some(source_text) = ctx.extract_source(node) {
-        docs.push(text(source_text));
-        mark_comments_in_range_emitted(ctx, node.location.start_line, node.location.end_line);
-    }
-
-    // Trailing comment
-    let trailing = format_trailing_comment(ctx, node.location.end_line);
-    if !trailing.is_empty() {
-        docs.push(trailing);
-    }
-
-    let _ = keyword; // Used for potential future formatting
-
-    Ok(concat(docs))
-}
-
-/// Formats normal while/until with do...end
-fn format_normal_while_until(
+/// Completes a loop after its header: body and `end`
+fn format_loop(
+    mut docs: Vec<Doc>,
+    header_line: usize,
+    rest: &[Node],
     node: &Node,
     ctx: &mut FormatContext,
     registry: &RuleRegistry,
-    keyword: &str,
 ) -> Result<Doc> {
-    let mut docs: Vec<Doc> = Vec::with_capacity(8);
-
-    // Leading comments
-    let leading = format_leading_comments(ctx, node.location.start_line);
-    if !leading.is_empty() {
-        docs.push(leading);
-    }
-
-    docs.push(text(keyword));
-    docs.push(text(" "));
-
-    // Emit predicate (condition) - first child
-    if let Some(predicate) = node.children.first() {
-        if let Some(source_text) = ctx.extract_source(predicate) {
-            docs.push(text(source_text));
-        }
-    }
-
-    // Trailing comment on same line as while/until
-    let trailing = format_trailing_comment(ctx, node.location.start_line);
-    if !trailing.is_empty() {
-        docs.push(trailing);
-    }
-
-    // Emit body - second child (StatementsNode)
-    if let Some(body) = node.children.get(1) {
-        if matches!(body.node_type, NodeType::StatementsNode) {
-            let body_doc = format_statements(body, ctx, registry)?;
-            docs.push(indent(concat(vec![hardline(), body_doc])));
-        }
-    }
-
+    let end_line = node.location.end_line;
+    docs.push(format_clause_body(
+        find_statements(rest),
+        header_line,
+        ClauseEnd::End { line: end_line },
+        ctx,
+        registry,
+    )?);
     docs.push(hardline());
     docs.push(text("end"));
-
-    // Trailing comment on end line
-    let end_trailing = format_trailing_comment(ctx, node.location.end_line);
-    if !end_trailing.is_empty() {
-        docs.push(end_trailing);
-    }
-
-    Ok(concat(docs))
-}
-
-/// Formats for loop
-fn format_for(node: &Node, ctx: &mut FormatContext, registry: &RuleRegistry) -> Result<Doc> {
-    let mut docs: Vec<Doc> = Vec::with_capacity(10);
-
-    // Leading comments
-    let leading = format_leading_comments(ctx, node.location.start_line);
-    if !leading.is_empty() {
-        docs.push(leading);
-    }
-
-    docs.push(text("for "));
-
-    // node.children: [index, collection, statements]
-    // index: LocalVariableTargetNode or MultiTargetNode
-    // collection: expression
-    // statements: StatementsNode
-
-    // Emit index variable - first child
-    if let Some(index) = node.children.first() {
-        if let Some(source_text) = ctx.extract_source(index) {
-            docs.push(text(source_text));
-        }
-    }
-
-    docs.push(text(" in "));
-
-    // Emit collection - second child
-    if let Some(collection) = node.children.get(1) {
-        if let Some(source_text) = ctx.extract_source(collection) {
-            docs.push(text(source_text));
-        }
-    }
-
-    // Emit body - third child (StatementsNode)
-    if let Some(body) = node.children.get(2) {
-        if matches!(body.node_type, NodeType::StatementsNode) {
-            let body_doc = format_statements(body, ctx, registry)?;
-            docs.push(indent(concat(vec![hardline(), body_doc])));
-        }
-    }
-
-    docs.push(hardline());
-    docs.push(text("end"));
-
-    // Trailing comment on end line
-    let trailing = format_trailing_comment(ctx, node.location.end_line);
-    if !trailing.is_empty() {
-        docs.push(trailing);
-    }
-
+    docs.push(format_trailing_comment(ctx, end_line));
     Ok(concat(docs))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ast::{FormattingInfo, Location};
+    use crate::ast::{FormattingInfo, Location, NodeType};
     use crate::config::Config;
     use crate::doc::Printer;
     use std::collections::HashMap;

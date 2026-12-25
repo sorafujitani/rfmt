@@ -19,6 +19,18 @@ use std::path::{Path, PathBuf};
 /// side before the exact metadata comparison.
 const DEAD_METADATA_KEYS: [&str; 4] = ["parameters_count", "message", "content", "value"];
 
+/// Keys the native converter adds beyond what the bridge ever produced, so
+/// the frozen JSON cannot contain them.
+const NATIVE_ONLY_METADATA_KEYS: [&str; 7] = [
+    "literal_lines",
+    "receiver_operator",
+    "header_end_offset",
+    "is_endless",
+    "has_begin_keyword",
+    "parameters_start_offset",
+    "parameters_end_offset",
+];
+
 fn fixtures_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/parity")
 }
@@ -38,10 +50,13 @@ fn push_diff<T: std::fmt::Debug + PartialEq>(
     }
 }
 
-fn live_metadata(metadata: &HashMap<String, String>) -> HashMap<String, String> {
+fn metadata_without(
+    metadata: &HashMap<String, String>,
+    excluded: &[&str],
+) -> HashMap<String, String> {
     metadata
         .iter()
-        .filter(|(key, _)| !DEAD_METADATA_KEYS.contains(&key.as_str()))
+        .filter(|(key, _)| !excluded.contains(&key.as_str()))
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect()
 }
@@ -103,8 +118,16 @@ fn compare_nodes(path: &str, json: &Node, native: &Node, diffs: &mut Vec<String>
         &native.formatting.multiline,
     );
 
-    let json_metadata = live_metadata(&json.metadata);
-    push_diff(diffs, path, "metadata", &json_metadata, &native.metadata);
+    // The mutation tests below pass a native tree as `json` too, so that side
+    // drops both key sets.
+    let excluded = [&DEAD_METADATA_KEYS[..], &NATIVE_ONLY_METADATA_KEYS[..]].concat();
+    push_diff(
+        diffs,
+        path,
+        "metadata",
+        &metadata_without(&json.metadata, &excluded),
+        &metadata_without(&native.metadata, &NATIVE_ONLY_METADATA_KEYS),
+    );
 
     push_diff(
         diffs,

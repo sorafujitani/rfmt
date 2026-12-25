@@ -43,47 +43,49 @@ pub struct Printer<'a> {
     output: String,
     /// Current column position (0-indexed)
     pos: usize,
-    /// Pre-computed indent strings by width (avoids allocation during print)
-    indent_cache: Vec<String>,
+    /// Indentation owed to the current line. Written with the line's first
+    /// text, so that blank lines never carry trailing whitespace.
+    pending_indent: usize,
 }
-
-const MAX_PRECACHED_INDENT: usize = 32;
 
 impl<'a> Printer<'a> {
     /// Creates a new printer with the given configuration.
     pub fn new(config: &'a Config) -> Self {
-        let indent_width = config.formatting.indent_width;
-        let indent_style = &config.formatting.indent_style;
-
-        let indent_cache = (0..=MAX_PRECACHED_INDENT)
-            .map(|width| Self::build_indent_string(width, indent_width, indent_style))
-            .collect();
-
         Self {
             config,
             output: String::new(),
             pos: 0,
-            indent_cache,
+            pending_indent: 0,
         }
     }
 
-    #[inline]
-    fn build_indent_string(width: usize, indent_width: usize, style: &IndentStyle) -> String {
-        match style {
-            IndentStyle::Spaces => " ".repeat(width),
-            IndentStyle::Tabs if indent_width == 0 => String::new(),
-            IndentStyle::Tabs => {
-                let tabs = width / indent_width;
-                let spaces = width % indent_width;
-                if spaces == 0 {
-                    "\t".repeat(tabs)
-                } else {
-                    let mut result = String::with_capacity(tabs + spaces);
-                    result.extend(std::iter::repeat_n('\t', tabs));
-                    result.extend(std::iter::repeat_n(' ', spaces));
-                    result
-                }
-            }
+    fn newline(&mut self, indent: usize) {
+        self.output.push('\n');
+        self.pending_indent = indent;
+        self.pos = indent;
+    }
+
+    fn write_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let indent = std::mem::take(&mut self.pending_indent);
+        // Tabs cover whole indent levels, spaces the remainder (alignment).
+        let (tabs, spaces) = match self.config.formatting.indent_style {
+            IndentStyle::Spaces => (0, indent),
+            IndentStyle::Tabs => match self.config.formatting.indent_width {
+                0 => (0, 0),
+                width => (indent / width, indent % width),
+            },
+        };
+        self.output.extend(std::iter::repeat_n('\t', tabs));
+        self.output.extend(std::iter::repeat_n(' ', spaces));
+
+        self.output.push_str(text);
+        // Text taken from the source may span lines; the column restarts there.
+        match text.rsplit_once('\n') {
+            Some((_, last_line)) => self.pos = last_line.chars().count(),
+            None => self.pos += text.chars().count(),
         }
     }
 
@@ -92,6 +94,7 @@ impl<'a> Printer<'a> {
     pub fn print(&mut self, doc: &Doc) -> String {
         self.output.clear();
         self.pos = 0;
+        self.pending_indent = 0;
 
         let mut commands: Vec<PrintCommand> = vec![PrintCommand {
             indent: 0,
@@ -108,18 +111,6 @@ impl<'a> Printer<'a> {
             self.output.push('\n');
         }
 
-        // Strip trailing whitespace on every line.
-        //
-        // When a `hardline` lands inside an `indent(...)` region and is
-        // immediately followed by another newline (because the user wrote a
-        // blank line between statements), the printer first emits
-        // `"\n" + indent_spaces`, then the next newline runs over those
-        // spaces — leaving them on the otherwise-blank line. Stripping here
-        // is simpler and safer than threading "next is newline?" state
-        // through `Doc::Line` emission, and it also removes stray spaces
-        // that show up after inline trailing comments.
-        strip_trailing_line_whitespace(&mut self.output);
-
         std::mem::take(&mut self.output)
     }
 
@@ -128,8 +119,7 @@ impl<'a> Printer<'a> {
     fn process_command<'b>(&mut self, cmd: PrintCommand<'b>, commands: &mut Vec<PrintCommand<'b>>) {
         match cmd.doc {
             Doc::Text(s) => {
-                self.output.push_str(s);
-                self.pos += s.chars().count();
+                self.write_text(s);
             }
 
             Doc::Concat(docs) => {
@@ -166,27 +156,10 @@ impl<'a> Printer<'a> {
                 hard,
                 literal,
             } => match (cmd.mode, *hard) {
-                (_, true) => {
-                    self.output.push('\n');
-                    if !*literal {
-                        let indent_str = self.get_indent(cmd.indent);
-                        self.output.push_str(&indent_str);
-                        self.pos = cmd.indent;
-                    } else {
-                        self.pos = 0;
-                    }
-                }
+                (_, true) => self.newline(if *literal { 0 } else { cmd.indent }),
                 (Mode::Flat, false) if *soft => {}
-                (Mode::Flat, false) => {
-                    self.output.push(' ');
-                    self.pos += 1;
-                }
-                (Mode::Break, false) => {
-                    self.output.push('\n');
-                    let indent_str = self.get_indent(cmd.indent);
-                    self.output.push_str(&indent_str);
-                    self.pos = cmd.indent;
-                }
+                (Mode::Flat, false) => self.write_text(" "),
+                (Mode::Break, false) => self.newline(cmd.indent),
             },
 
             Doc::Indent(contents) => {
@@ -217,22 +190,22 @@ impl<'a> Printer<'a> {
             Doc::Empty => {}
 
             Doc::TrailingComment(text) => {
-                self.output.push(' ');
-                self.output.push_str(text);
-                self.pos += 1 + text.chars().count();
+                self.write_text(" ");
+                self.write_text(text);
             }
 
             Doc::LeadingComment {
                 text,
                 hard_line_after,
             } => {
-                self.output.push_str(text);
-                self.pos += text.chars().count();
+                // `=begin` is only a comment at the start of a line; indented
+                // it would be a syntax error.
+                if text.starts_with("=begin") {
+                    self.pending_indent = 0;
+                }
+                self.write_text(text);
                 if *hard_line_after {
-                    self.output.push('\n');
-                    let indent_str = self.get_indent(cmd.indent);
-                    self.output.push_str(&indent_str);
-                    self.pos = cmd.indent;
+                    self.newline(cmd.indent);
                 }
             }
 
@@ -397,46 +370,6 @@ impl<'a> Printer<'a> {
 
         width <= remaining
     }
-
-    fn get_indent(&mut self, width: usize) -> String {
-        if width < self.indent_cache.len() {
-            return self.indent_cache[width].clone();
-        }
-
-        let indent_width = self.config.formatting.indent_width;
-        let indent_style = &self.config.formatting.indent_style;
-        while self.indent_cache.len() <= width {
-            let w = self.indent_cache.len();
-            self.indent_cache
-                .push(Self::build_indent_string(w, indent_width, indent_style));
-        }
-        self.indent_cache[width].clone()
-    }
-}
-
-/// Strips trailing ASCII spaces/tabs from every line in `s` in-place.
-///
-/// Heredoc content embedded in `Doc::Text` also passes through this pass;
-/// trailing whitespace inside a heredoc body is extremely rare in real Ruby
-/// code and Rails projects universally run with `Layout/TrailingWhitespace`,
-/// so trimming unconditionally matches project conventions.
-fn strip_trailing_line_whitespace(buf: &mut String) {
-    if !buf.bytes().any(|b| b == b' ' || b == b'\t') {
-        return;
-    }
-
-    let mut out = String::with_capacity(buf.len());
-    for line in buf.split_inclusive('\n') {
-        // `split_inclusive` keeps the trailing `\n` attached to the line.
-        if let Some(stripped) = line.strip_suffix('\n') {
-            out.push_str(stripped.trim_end_matches([' ', '\t']));
-            out.push('\n');
-        } else {
-            // Final line without a trailing newline.
-            out.push_str(line.trim_end_matches([' ', '\t']));
-        }
-    }
-    *buf = out;
 }
 
 #[cfg(test)]
